@@ -25,6 +25,7 @@ import (
 	"github.com/opentally/opentally-bridge/internal/syncer"
 	"github.com/opentally/opentally-bridge/internal/tally/envelopes"
 	"github.com/opentally/opentally-bridge/internal/tally/mocktally"
+	"github.com/opentally/opentally-bridge/internal/tally/parsers"
 )
 
 func TestCLIVersionAndEndToEndOnceCycle(t *testing.T) {
@@ -340,5 +341,251 @@ func TestNextPollDelayHonorsFollowUp(t *testing.T) {
 	}
 	if got := nextPollDelay(20, summary); got != 5*time.Second {
 		t.Fatalf("expected 5s follow-up delay, got %v", got)
+	}
+}
+
+func TestShouldRunBackupForCompanySelectiveVsGlobal(t *testing.T) {
+	coA := parsers.CompanyInfo{IdentityHash: "hash-a", GUID: "guid-a", CompanyNumber: "100001"}
+	coB := parsers.CompanyInfo{IdentityHash: "hash-b", GUID: "guid-b", CompanyNumber: "100002"}
+
+	// Selective per-company flag: only Company A runs when Companies[] flags A=true, B=false.
+	selective := &cloud.HeartbeatResponse{
+		BackupRequested: true,
+		Companies: []cloud.CloudCompanyState{
+			{IdentityHash: "hash-a", BackupRequested: true},
+			{IdentityHash: "hash-b", BackupRequested: false},
+		},
+	}
+	if !shouldRunBackupForCompany(false, selective, coA) {
+		t.Fatalf("expected Company A backup requested")
+	}
+	if shouldRunBackupForCompany(false, selective, coB) {
+		t.Fatalf("expected Company B skipped when only Company A requested backup")
+	}
+
+	// Global-only flag (no per-company entries): triggers for loaded company.
+	globalOnly := &cloud.HeartbeatResponse{BackupRequested: true}
+	if !shouldRunBackupForCompany(false, globalOnly, coA) {
+		t.Fatalf("expected global BackupRequested=true to trigger backup")
+	}
+	if shouldRunBackupForCompany(false, &cloud.HeartbeatResponse{BackupRequested: false}, coA) {
+		t.Fatalf("expected BackupRequested=false to skip backup")
+	}
+}
+
+func TestPollLoopAutoBackupTriggeredByHeartbeat(t *testing.T) {
+	ctx := context.Background()
+
+	mt := mocktally.New()
+	defer mt.Close()
+
+	dataRoot := filepath.Join(t.TempDir(), "TallyData")
+	companyDir := filepath.Join(dataRoot, "100001")
+	if err := os.MkdirAll(companyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origCompanyFile := bytes.Repeat([]byte("AUTOBK18"), 512)
+	if err := os.WriteFile(filepath.Join(companyDir, "Company.1800"), origCompanyFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(companyDir, "TranMgr.1800"), bytes.Repeat([]byte("TRAN1800"), 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mt.Company.Directory = companyDir
+
+	const issuedToken = "poll-auto-token"
+	const issuedSecret = "poll-auto-secret"
+
+	var (
+		mu              sync.Mutex
+		backupPending   = true
+		backupChunks    = make(map[int][]byte)
+		backupCompleted bool
+		backupCipher    []byte
+		backupSHA       string
+	)
+	doneCh := make(chan struct{}, 1)
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/tally-sync/v1/pair" {
+			_ = json.NewEncoder(w).Encode(cloud.PairResponse{
+				AgentID:     202,
+				DeviceToken: issuedToken,
+				HMACSecret:  issuedSecret,
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+issuedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		decodedBody := rawBody
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gr, err := gzip.NewReader(bytes.NewReader(rawBody))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			decodedBody, _ = io.ReadAll(gr)
+			_ = gr.Close()
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch {
+		case r.URL.Path == "/api/tally-sync/v1/heartbeat":
+			_ = json.NewEncoder(w).Encode(cloud.HeartbeatResponse{
+				AgentID:         202,
+				BackupRequested: backupPending,
+				Companies: []cloud.CloudCompanyState{
+					{
+						TallyCompanyID:  9,
+						IdentityHash:    mt.Company.IdentityHash,
+						CompanyGUID:     mt.Company.GUID,
+						CompanyNumber:   mt.Company.CompanyNumber,
+						BackupRequested: backupPending,
+					},
+				},
+			})
+		case r.URL.Path == "/api/tally-sync/v1/companies/register":
+			_ = json.NewEncoder(w).Encode(cloud.CompanyRegisterResponse{
+				TallyCompanyID: 9,
+				IdentityHash:   mt.Company.IdentityHash,
+				CompanyGUID:    mt.Company.GUID,
+				CompanyNumber:  mt.Company.CompanyNumber,
+				Name:           mt.Company.Name,
+				SyncEnabled:    true,
+			})
+		case r.URL.Path == "/api/tally-sync/v1/ingest/masters",
+			r.URL.Path == "/api/tally-sync/v1/ingest/vouchers",
+			r.URL.Path == "/api/tally-sync/v1/ingest/balances",
+			r.URL.Path == "/api/tally-sync/v1/ingest/reports":
+			_ = json.NewEncoder(w).Encode(cloud.IngestResponse{Status: "ok", CursorAdvanced: true})
+		case r.URL.Path == "/api/tally-sync/v1/outbox/lease":
+			_ = json.NewEncoder(w).Encode(cloud.OutboxLeaseResponse{})
+		case r.URL.Path == "/api/tally-sync/v1/backups/init":
+			var req cloud.BackupInitRequest
+			_ = json.Unmarshal(decodedBody, &req)
+			backupPending = false
+			_ = json.NewEncoder(w).Encode(cloud.BackupInitResponse{
+				BackupUUID:     req.BackupUUID,
+				UploadMode:     "relay",
+				ChunkSizeBytes: 8 << 20,
+			})
+		case strings.Contains(r.URL.Path, "/chunks/"):
+			idxStr := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			idx, _ := strconv.Atoi(idxStr)
+			backupChunks[idx] = append([]byte(nil), rawBody...)
+			var done []int
+			for k := range backupChunks {
+				done = append(done, k)
+			}
+			sort.Ints(done)
+			_ = json.NewEncoder(w).Encode(cloud.BackupChunkResponse{
+				ChunkIndex:     idx,
+				ChunkSHA256:    r.Header.Get("X-Chunk-Sha256"),
+				UploadedChunks: done,
+			})
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			var req cloud.BackupCompleteRequest
+			_ = json.Unmarshal(decodedBody, &req)
+			var buf bytes.Buffer
+			for i := 0; i < len(backupChunks); i++ {
+				buf.Write(backupChunks[i])
+			}
+			backupCipher = append([]byte(nil), buf.Bytes()...)
+			sum := sha256.Sum256(backupCipher)
+			backupSHA = hex.EncodeToString(sum[:])
+			if backupSHA != req.CiphertextSHA256 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
+			backupCompleted = true
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+			_ = json.NewEncoder(w).Encode(cloud.BackupCompleteResponse{
+				Status:        "verified",
+				RetentionTier: "daily",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	appDataDir := t.TempDir()
+	app, err := openBridgeApp(ctx, "", appDataDir, false)
+	if err != nil {
+		t.Fatalf("openBridgeApp failed: %v", err)
+	}
+	defer app.Close()
+
+	if _, err := app.Pair(ctx, cloudSrv.URL, "V7KM-4Q9P", "AUTO-BK-PC"); err != nil {
+		t.Fatalf("Pair failed: %v", err)
+	}
+	cfg := app.Config()
+	cfg.TallyHost = mt.Host
+	cfg.TallyPort = mt.Port
+	cfg.MinRequestSpacingMs = 0
+	cfg.GentleBackfillPauseMs = 0
+	cfg.PollIntervalSeconds = 5
+	if err := app.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+
+	// Run pollLoop directly without any manual click — HeartbeatResponse.BackupRequested MUST fire RunBackup!
+	loopCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		app.pollLoop(loopCtx, nil)
+	}()
+
+	select {
+	case <-doneCh:
+		cancel()
+	case <-loopCtx.Done():
+		t.Fatalf("timed out waiting for pollLoop to auto-execute BackupRequested")
+	}
+	<-loopDone
+
+	mu.Lock()
+	completed := backupCompleted
+	cipherBytes := backupCipher
+	gotSHA := backupSHA
+	mu.Unlock()
+
+	if !completed || len(cipherBytes) == 0 || gotSHA == "" {
+		t.Fatalf("expected pollLoop automated backup completed, got completed=%v bytes=%d sha=%s", completed, len(cipherBytes), gotSHA)
+	}
+
+	// Verify DPAPI/ProtectedFileStore persisted RecoveryKey and decrypts uploaded .otbak cleanly!
+	creds, err := app.credStore.Load()
+	if err != nil || creds.RecoveryKey == "" {
+		t.Fatalf("expected persisted RecoveryKey in credential store, err=%v", err)
+	}
+	otbakPath := filepath.Join(t.TempDir(), "poll-auto.otbak")
+	if err := os.WriteFile(otbakPath, cipherBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restoreDest := t.TempDir()
+	rstRes, err := backup.RestoreFromFile(ctx, backup.RestoreOptions{
+		OTBAKPath:                otbakPath,
+		RecoveryKey:              creds.RecoveryKey,
+		ExpectedCiphertextSHA256: gotSHA,
+		DestRoot:                 restoreDest,
+	})
+	if err != nil {
+		t.Fatalf("restore of pollLoop auto-backup failed: %v", err)
+	}
+	restoredData, err := os.ReadFile(filepath.Join(rstRes.TargetDir, "Company.1800"))
+	if err != nil || !bytes.Equal(restoredData, origCompanyFile) {
+		t.Fatalf("restored Company.1800 mismatch: err=%v", err)
 	}
 }

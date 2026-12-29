@@ -219,26 +219,33 @@ func runRestoreCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 	return 0
 }
 
-// OnceCycleSummary reports everything executed in one headless --cli --once pass.
+// OnceCycleSummary reports everything executed in one headless --cli --once or daemon poll pass.
 type OnceCycleSummary struct {
-	HeartbeatSent  bool                      `json:"heartbeat_sent"`
-	SyncResults    []syncer.CycleResult      `json:"sync_results"`
-	OutboxResults  []outbox.ExecutionSummary `json:"outbox_results,omitempty"`
-	BackupResults  []*backup.RunResult       `json:"backup_results,omitempty"`
-	TallyVersion   string                    `json:"tally_version,omitempty"`
-	TallyEdition   string                    `json:"tally_edition,omitempty"`
+	HeartbeatSent            bool                      `json:"heartbeat_sent"`
+	BackupRequested          bool                      `json:"backup_requested,omitempty"`
+	BackupRequestedCompanies []string                  `json:"backup_requested_companies,omitempty"`
+	SyncResults              []syncer.CycleResult      `json:"sync_results"`
+	OutboxResults            []outbox.ExecutionSummary `json:"outbox_results,omitempty"`
+	BackupResults            []*backup.RunResult       `json:"backup_results,omitempty"`
+	TallyVersion             string                    `json:"tally_version,omitempty"`
+	TallyEdition             string                    `json:"tally_edition,omitempty"`
 }
 
+const defaultBackupRetryCooldown = 5 * time.Minute
+
 type bridgeApp struct {
-	mu          sync.RWMutex
-	cfgPath     string
-	dataDir     string
-	cfg         config.AgentConfig
-	credStore   *config.ProtectedFileStore
-	store       *store.Store
-	allowVSS    bool
-	wakeCh      chan struct{}
-	localUISrv  *localui.Server
+	mu                  sync.RWMutex
+	cfgPath             string
+	dataDir             string
+	cfg                 config.AgentConfig
+	credStore           *config.ProtectedFileStore
+	store               *store.Store
+	allowVSS            bool
+	wakeCh              chan struct{}
+	localUISrv          *localui.Server
+	backupMu            sync.Mutex
+	backupFailedAt      map[string]time.Time
+	backupRetryCooldown time.Duration
 }
 
 func openBridgeApp(ctx context.Context, cfgPath, dataDir string, allowVSS bool) (*bridgeApp, error) {
@@ -276,13 +283,15 @@ func openBridgeApp(ctx context.Context, cfgPath, dataDir string, allowVSS bool) 
 	}
 
 	app := &bridgeApp{
-		cfgPath:   resolvedCfgPath,
-		dataDir:   resolvedDataDir,
-		cfg:       cfg,
-		credStore: config.NewProtectedFileStore(filepath.Join(resolvedDataDir, "credentials.bin")),
-		store:     st,
-		allowVSS:  allowVSS,
-		wakeCh:    make(chan struct{}, 1),
+		cfgPath:             resolvedCfgPath,
+		dataDir:             resolvedDataDir,
+		cfg:                 cfg,
+		credStore:           config.NewProtectedFileStore(filepath.Join(resolvedDataDir, "credentials.bin")),
+		store:               st,
+		allowVSS:            allowVSS,
+		wakeCh:              make(chan struct{}, 1),
+		backupFailedAt:      make(map[string]time.Time),
+		backupRetryCooldown: defaultBackupRetryCooldown,
 	}
 
 	uiSrv, err := localui.NewServer(localui.Dependencies{
@@ -414,6 +423,10 @@ func (a *bridgeApp) Pair(ctx context.Context, serverURL, code, agentName string)
 
 // RunOnceCycle executes one full cycle: probe -> heartbeat -> sync -> outbox -> optional backup.
 func (a *bridgeApp) RunOnceCycle(ctx context.Context, includeReports, forceBackup bool) (*OnceCycleSummary, error) {
+	return a.runCycle(ctx, includeReports, forceBackup, false)
+}
+
+func (a *bridgeApp) runCycle(ctx context.Context, includeReports, forceBackup, deferRequestedBackups bool) (*OnceCycleSummary, error) {
 	cc, err := a.newCloudClient()
 	if err != nil {
 		return nil, err
@@ -467,9 +480,10 @@ func (a *bridgeApp) RunOnceCycle(ctx context.Context, includeReports, forceBacku
 	syn.SetSchemaProfile(env.SchemaProfile)
 
 	summary := &OnceCycleSummary{
-		HeartbeatSent: true,
-		TallyVersion:  env.AppVersion,
-		TallyEdition:  env.Edition,
+		HeartbeatSent:   true,
+		BackupRequested: hbResp.BackupRequested,
+		TallyVersion:    env.AppVersion,
+		TallyEdition:    env.Edition,
 	}
 
 	doReports := includeReports || hbResp.ReportRefreshRequested
@@ -490,22 +504,55 @@ func (a *bridgeApp) RunOnceCycle(ctx context.Context, includeReports, forceBacku
 			summary.OutboxResults = append(summary.OutboxResults, obSummaries...)
 		}
 
-		wantBackup := forceBackup || hbResp.BackupRequested
-		for _, hc := range hbResp.Companies {
-			if hc.IdentityHash == co.IdentityHash && hc.BackupRequested {
-				wantBackup = true
+		if shouldRunBackupForCompany(forceBackup, hbResp, co) {
+			summary.BackupRequested = true
+			summary.BackupRequestedCompanies = append(summary.BackupRequestedCompanies, co.GUID)
+			if !deferRequestedBackups {
+				bkRes, bkErr := a.RunBackup(ctx, co.GUID, "", "", "", false)
+				if bkErr != nil {
+					return summary, fmt.Errorf("backup company %s: %w", co.CompanyNumber, bkErr)
+				}
+				summary.BackupResults = append(summary.BackupResults, bkRes)
 			}
-		}
-		if wantBackup {
-			bkRes, bkErr := a.RunBackup(ctx, co.GUID, "", "", "", false)
-			if bkErr != nil {
-				return summary, fmt.Errorf("backup company %s: %w", co.CompanyNumber, bkErr)
-			}
-			summary.BackupResults = append(summary.BackupResults, bkRes)
 		}
 	}
 
 	return summary, nil
+}
+
+func shouldRunBackupForCompany(forceBackup bool, hbResp *cloud.HeartbeatResponse, co parsers.CompanyInfo) bool {
+	if forceBackup {
+		return true
+	}
+	if hbResp == nil {
+		return false
+	}
+	hasPerCompanyRequest := false
+	for _, hc := range hbResp.Companies {
+		if hc.BackupRequested {
+			hasPerCompanyRequest = true
+			if matchesHeartbeatCompany(hc, co) {
+				return true
+			}
+		}
+	}
+	if hasPerCompanyRequest {
+		return false
+	}
+	return hbResp.BackupRequested
+}
+
+func matchesHeartbeatCompany(hc cloud.CloudCompanyState, co parsers.CompanyInfo) bool {
+	if hc.IdentityHash != "" && co.IdentityHash != "" && strings.EqualFold(hc.IdentityHash, co.IdentityHash) {
+		return true
+	}
+	if hc.CompanyGUID != "" && co.GUID != "" && strings.EqualFold(hc.CompanyGUID, co.GUID) {
+		return true
+	}
+	if hc.CompanyNumber != "" && co.CompanyNumber != "" && strings.EqualFold(hc.CompanyNumber, co.CompanyNumber) {
+		return true
+	}
+	return false
 }
 
 func (a *bridgeApp) RunReconcileAll(ctx context.Context) (any, error) {
@@ -720,23 +767,8 @@ func (a *bridgeApp) RunDaemon(ctx context.Context, withTray bool) error {
 }
 
 func (a *bridgeApp) pollLoop(ctx context.Context, ctrl tray.Controller) {
-	runTick := func() time.Duration {
-		if ctrl != nil {
-			ctrl.UpdateStatus(tray.Status{State: "syncing", Tooltip: "OpenTally Bridge — Syncing...", LocalUIURL: a.localUISrv.URL()})
-		}
-		summary, err := a.RunOnceCycle(ctx, false, false)
-		if ctrl != nil {
-			if err != nil {
-				ctrl.UpdateStatus(tray.Status{State: "offline", Tooltip: "OpenTally Bridge — Waiting for Tally/Cloud", LocalUIURL: a.localUISrv.URL()})
-			} else {
-				ctrl.UpdateStatus(tray.Status{State: "online", Tooltip: "OpenTally Bridge — Connected & Synced", LocalUIURL: a.localUISrv.URL()})
-			}
-		}
-		return nextPollDelay(a.Config().PollIntervalSeconds, summary)
-	}
-
 	// Initial startup tick.
-	delay := runTick()
+	delay := a.runPollTick(ctx, ctrl)
 
 	for {
 		timer := time.NewTimer(delay)
@@ -746,11 +778,93 @@ func (a *bridgeApp) pollLoop(ctx context.Context, ctrl tray.Controller) {
 			return
 		case <-a.wakeCh:
 			timer.Stop()
-			delay = runTick()
+			delay = a.runPollTick(ctx, ctrl)
 		case <-timer.C:
-			delay = runTick()
+			delay = a.runPollTick(ctx, ctrl)
 		}
 	}
+}
+
+func (a *bridgeApp) runPollTick(ctx context.Context, ctrl tray.Controller) time.Duration {
+	if ctrl != nil {
+		ctrl.UpdateStatus(tray.Status{State: "syncing", Tooltip: "OpenTally Bridge — Syncing...", LocalUIURL: a.localUISrv.URL()})
+	}
+	summary, err := a.runCycle(ctx, false, false, true)
+	if err == nil && summary != nil && (summary.BackupRequested || len(summary.BackupRequestedCompanies) > 0) {
+		a.runScheduledBackups(ctx, ctrl, summary)
+	}
+	if ctrl != nil {
+		if err != nil {
+			ctrl.UpdateStatus(tray.Status{State: "offline", Tooltip: "OpenTally Bridge — Waiting for Tally/Cloud", LocalUIURL: a.localUISrv.URL()})
+		} else {
+			ctrl.UpdateStatus(tray.Status{State: "online", Tooltip: "OpenTally Bridge — Connected & Synced", LocalUIURL: a.localUISrv.URL()})
+		}
+	}
+	return nextPollDelay(a.Config().PollIntervalSeconds, summary)
+}
+
+func (a *bridgeApp) runScheduledBackups(ctx context.Context, ctrl tray.Controller, summary *OnceCycleSummary) {
+	targets := summary.BackupRequestedCompanies
+	if len(targets) == 0 && summary.BackupRequested {
+		targets = []string{""}
+	}
+	for _, companyGUID := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		if a.isBackupOnCooldown(companyGUID) {
+			continue
+		}
+		if ctrl != nil {
+			ctrl.UpdateStatus(tray.Status{
+				State:      "syncing",
+				Tooltip:    "OpenTally Bridge — Running scheduled cloud backup...",
+				LocalUIURL: a.localUISrv.URL(),
+			})
+		}
+		_ = a.store.AppendDiagnostic(ctx, "info", "backup", "AUTO_BACKUP_STARTED",
+			fmt.Sprintf("heartbeat BackupRequested triggered automated backup (company_guid=%s)", companyGUID), nil)
+
+		bkRes, bkErr := a.RunBackup(ctx, companyGUID, "", "", "", false)
+		if bkErr != nil {
+			a.markBackupFailed(companyGUID)
+			_ = a.store.AppendDiagnostic(ctx, "error", "backup", "AUTO_BACKUP_FAILED",
+				fmt.Sprintf("automated backup failed (company_guid=%s): %v", companyGUID, bkErr), nil)
+			continue
+		}
+		a.clearBackupCooldown(companyGUID)
+		summary.BackupResults = append(summary.BackupResults, bkRes)
+		_ = a.store.AppendDiagnostic(ctx, "info", "backup", "AUTO_BACKUP_COMPLETED",
+			fmt.Sprintf("automated backup verified (company_guid=%s, backup_uuid=%s)", companyGUID, bkRes.BackupUUID), nil)
+	}
+}
+
+func (a *bridgeApp) isBackupOnCooldown(companyGUID string) bool {
+	a.backupMu.Lock()
+	defer a.backupMu.Unlock()
+	if a.backupRetryCooldown <= 0 {
+		return false
+	}
+	failedAt, ok := a.backupFailedAt[companyGUID]
+	if !ok {
+		return false
+	}
+	return time.Since(failedAt) < a.backupRetryCooldown
+}
+
+func (a *bridgeApp) markBackupFailed(companyGUID string) {
+	a.backupMu.Lock()
+	defer a.backupMu.Unlock()
+	if a.backupFailedAt == nil {
+		a.backupFailedAt = make(map[string]time.Time)
+	}
+	a.backupFailedAt[companyGUID] = time.Now()
+}
+
+func (a *bridgeApp) clearBackupCooldown(companyGUID string) {
+	a.backupMu.Lock()
+	defer a.backupMu.Unlock()
+	delete(a.backupFailedAt, companyGUID)
 }
 
 func nextPollDelay(pollIntervalSeconds int, summary *OnceCycleSummary) time.Duration {

@@ -879,10 +879,31 @@ func (s *Server) handleLedgerImportLocked(reqXML string) string {
 				RequestData struct {
 					Messages []struct {
 						Ledger struct {
-							NameAttr string `xml:"NAME,attr"`
-							RemoteID string `xml:"REMOTEID,attr"`
-							Name     string `xml:"NAME"`
-							Parent   string `xml:"PARENT"`
+							NameAttr   string `xml:"NAME,attr"`
+							RemoteID   string `xml:"REMOTEID,attr"`
+							ActionAttr string `xml:"ACTION,attr"`
+							Name       string `xml:"NAME"`
+							Parent     string `xml:"PARENT"`
+							Mobile     string `xml:"LEDGERMOBILE"`
+							Email      string `xml:"EMAIL"`
+							PartyGSTIN string `xml:"PARTYGSTIN"`
+							LedState   string `xml:"LEDSTATENAME"`
+							Pincode    string `xml:"PINCODE"`
+							FlatAddr   struct {
+								Lines []string `xml:"ADDRESS"`
+							} `xml:"ADDRESS.LIST"`
+							Mailing []struct {
+								State   string `xml:"STATE"`
+								Pincode string `xml:"PINCODE"`
+								Addr    struct {
+									Lines []string `xml:"ADDRESS"`
+								} `xml:"ADDRESS.LIST"`
+							} `xml:"LEDMAILINGDETAILS.LIST"`
+							GSTReg []struct {
+								GSTIN   string `xml:"GSTIN"`
+								RegType string `xml:"GSTREGISTRATIONTYPE"`
+								State   string `xml:"STATE"`
+							} `xml:"LEDGSTREGDETAILS.LIST"`
 						} `xml:"LEDGER"`
 					} `xml:"TALLYMESSAGE"`
 				} `xml:"REQUESTDATA"`
@@ -893,10 +914,93 @@ func (s *Server) handleLedgerImportLocked(reqXML string) string {
 		return `<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><LINEERROR>Malformed ledger XML</LINEERROR></DATA></BODY></ENVELOPE>`
 	}
 	xl := env.Body.ImportData.RequestData.Messages[0].Ledger
+	action := strings.ToLower(strings.TrimSpace(xl.ActionAttr))
+	if action == "delete" {
+		return `<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><LINEERROR>Delete action rejected</LINEERROR></DATA></BODY></ENVELOPE>`
+	}
+
 	name := strings.TrimSpace(xl.Name)
 	if name == "" {
 		name = strings.TrimSpace(xl.NameAttr)
 	}
+	targetName := strings.TrimSpace(xl.NameAttr)
+	if targetName == "" {
+		targetName = name
+	}
+
+	gstin := strings.TrimSpace(xl.PartyGSTIN)
+	stateName := strings.TrimSpace(xl.LedState)
+	pincode := strings.TrimSpace(xl.Pincode)
+	var addrLines []string
+	addrLines = append(addrLines, xl.FlatAddr.Lines...)
+	if len(xl.Mailing) > 0 {
+		m := xl.Mailing[len(xl.Mailing)-1]
+		if len(m.Addr.Lines) > 0 {
+			addrLines = m.Addr.Lines
+		}
+		if strings.TrimSpace(m.State) != "" {
+			stateName = strings.TrimSpace(m.State)
+		}
+		if strings.TrimSpace(m.Pincode) != "" {
+			pincode = strings.TrimSpace(m.Pincode)
+		}
+	}
+	if len(xl.GSTReg) > 0 {
+		g := xl.GSTReg[len(xl.GSTReg)-1]
+		if strings.TrimSpace(g.GSTIN) != "" {
+			gstin = strings.TrimSpace(g.GSTIN)
+		}
+		if stateName == "" && strings.TrimSpace(g.State) != "" {
+			stateName = strings.TrimSpace(g.State)
+		}
+	}
+	cleanedAddr := make([]string, 0, len(addrLines))
+	for _, ln := range addrLines {
+		if t := strings.TrimSpace(ln); t != "" {
+			cleanedAddr = append(cleanedAddr, t)
+		}
+	}
+	addrText := strings.Join(cleanedAddr, "\n")
+
+	if action == "alter" {
+		for i := range s.Ledgers {
+			if strings.EqualFold(s.Ledgers[i].Name, targetName) || strings.EqualFold(s.Ledgers[i].Name, name) {
+				s.Company.AltMstID++
+				s.Ledgers[i].AlterID = s.Company.AltMstID
+				if name != "" {
+					s.Ledgers[i].Name = name
+				}
+				if strings.TrimSpace(xl.Parent) != "" {
+					s.Ledgers[i].ParentGroup = strings.TrimSpace(xl.Parent)
+				}
+				if gstin != "" {
+					s.Ledgers[i].GSTIN = gstin
+				}
+				if stateName != "" {
+					s.Ledgers[i].StateName = stateName
+				}
+				if pincode != "" {
+					s.Ledgers[i].Pincode = pincode
+				}
+				if addrText != "" {
+					s.Ledgers[i].AddressText = addrText
+				}
+				if strings.TrimSpace(xl.Mobile) != "" {
+					s.Ledgers[i].Mobile = strings.TrimSpace(xl.Mobile)
+				}
+				if strings.TrimSpace(xl.Email) != "" {
+					s.Ledgers[i].Email = strings.TrimSpace(xl.Email)
+				}
+				lastMID := s.Ledgers[i].MasterID
+				if s.NextImportLastMIDZero {
+					lastMID = 0
+				}
+				return fmt.Sprintf(`<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DATA><IMPORTRESULT><CREATED>0</CREATED><ALTERED>1</ALTERED><DELETED>0</DELETED><IGNORED>0</IGNORED><ERRORS>0</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS><LASTMID>%d</LASTMID></IMPORTRESULT></DATA></BODY></ENVELOPE>`, lastMID)
+			}
+		}
+		return fmt.Sprintf(`<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><IMPORTRESULT><CREATED>0</CREATED><ALTERED>0</ALTERED><DELETED>0</DELETED><IGNORED>0</IGNORED><ERRORS>1</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS></IMPORTRESULT><LINEERROR>Ledger '%s' does not exist!</LINEERROR></DATA></BODY></ENVELOPE>`, tally.EscapeXMLText(targetName))
+	}
+
 	s.nextMasterID++
 	s.Company.AltMstID++
 	newGUID := "tally-led-" + strconv.FormatInt(s.nextMasterID, 10)
@@ -906,6 +1010,12 @@ func (s *Server) handleLedgerImportLocked(reqXML string) string {
 		AlterID:     s.Company.AltMstID,
 		Name:        name,
 		ParentGroup: strings.TrimSpace(xl.Parent),
+		GSTIN:       gstin,
+		StateName:   stateName,
+		Pincode:     pincode,
+		AddressText: addrText,
+		Mobile:      strings.TrimSpace(xl.Mobile),
+		Email:       strings.TrimSpace(xl.Email),
 	})
 	lastMID := s.nextMasterID
 	if s.NextImportLastMIDZero {
@@ -921,11 +1031,15 @@ func (s *Server) handleStockItemImportLocked(reqXML string) string {
 				RequestData struct {
 					Messages []struct {
 						Item struct {
-							NameAttr  string `xml:"NAME,attr"`
-							RemoteID  string `xml:"REMOTEID,attr"`
-							Name      string `xml:"NAME"`
-							Parent    string `xml:"PARENT"`
-							BaseUnits string `xml:"BASEUNITS"`
+							NameAttr   string `xml:"NAME,attr"`
+							RemoteID   string `xml:"REMOTEID,attr"`
+							ActionAttr string `xml:"ACTION,attr"`
+							Name       string `xml:"NAME"`
+							Parent     string `xml:"PARENT"`
+							BaseUnits  string `xml:"BASEUNITS"`
+							HSNDetails []struct {
+								HSNCode string `xml:"HSNCODE"`
+							} `xml:"HSNDETAILS.LIST"`
 						} `xml:"STOCKITEM"`
 					} `xml:"TALLYMESSAGE"`
 				} `xml:"REQUESTDATA"`
@@ -936,10 +1050,50 @@ func (s *Server) handleStockItemImportLocked(reqXML string) string {
 		return `<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><LINEERROR>Malformed stock item XML</LINEERROR></DATA></BODY></ENVELOPE>`
 	}
 	xi := env.Body.ImportData.RequestData.Messages[0].Item
+	action := strings.ToLower(strings.TrimSpace(xi.ActionAttr))
+	if action == "delete" {
+		return `<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><LINEERROR>Delete action rejected</LINEERROR></DATA></BODY></ENVELOPE>`
+	}
 	name := strings.TrimSpace(xi.Name)
 	if name == "" {
 		name = strings.TrimSpace(xi.NameAttr)
 	}
+	targetName := strings.TrimSpace(xi.NameAttr)
+	if targetName == "" {
+		targetName = name
+	}
+	hsn := ""
+	if len(xi.HSNDetails) > 0 {
+		hsn = strings.TrimSpace(xi.HSNDetails[len(xi.HSNDetails)-1].HSNCode)
+	}
+
+	if action == "alter" {
+		for i := range s.StockItems {
+			if strings.EqualFold(s.StockItems[i].Name, targetName) || strings.EqualFold(s.StockItems[i].Name, name) {
+				s.Company.AltMstID++
+				s.StockItems[i].AlterID = s.Company.AltMstID
+				if name != "" {
+					s.StockItems[i].Name = name
+				}
+				if strings.TrimSpace(xi.Parent) != "" {
+					s.StockItems[i].StockGroupName = strings.TrimSpace(xi.Parent)
+				}
+				if strings.TrimSpace(xi.BaseUnits) != "" {
+					s.StockItems[i].BaseUnit = strings.TrimSpace(xi.BaseUnits)
+				}
+				if hsn != "" {
+					s.StockItems[i].HSNCode = hsn
+				}
+				lastMID := s.StockItems[i].MasterID
+				if s.NextImportLastMIDZero {
+					lastMID = 0
+				}
+				return fmt.Sprintf(`<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DATA><IMPORTRESULT><CREATED>0</CREATED><ALTERED>1</ALTERED><DELETED>0</DELETED><IGNORED>0</IGNORED><ERRORS>0</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS><LASTMID>%d</LASTMID></IMPORTRESULT></DATA></BODY></ENVELOPE>`, lastMID)
+			}
+		}
+		return fmt.Sprintf(`<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA><IMPORTRESULT><CREATED>0</CREATED><ALTERED>0</ALTERED><DELETED>0</DELETED><IGNORED>0</IGNORED><ERRORS>1</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS></IMPORTRESULT><LINEERROR>Stock Item '%s' does not exist!</LINEERROR></DATA></BODY></ENVELOPE>`, tally.EscapeXMLText(targetName))
+	}
+
 	s.nextMasterID++
 	s.Company.AltMstID++
 	newGUID := "tally-si-" + strconv.FormatInt(s.nextMasterID, 10)
@@ -950,6 +1104,7 @@ func (s *Server) handleStockItemImportLocked(reqXML string) string {
 		Name:           name,
 		StockGroupName: strings.TrimSpace(xi.Parent),
 		BaseUnit:       strings.TrimSpace(xi.BaseUnits),
+		HSNCode:        hsn,
 	})
 	lastMID := s.nextMasterID
 	if s.NextImportLastMIDZero {
@@ -1242,16 +1397,20 @@ func (s *Server) renderVoucherLookupLocked(reqXML string) string {
 func (s *Server) renderMasterLookupLocked(reqXML string) string {
 	var b strings.Builder
 	b.WriteString(`<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>`)
+	matchesName := func(name string) bool {
+		return strings.Contains(reqXML, `"`+name+`"`) ||
+			strings.Contains(reqXML, `"`+tally.EscapeXMLText(name)+`"`)
+	}
 	if strings.Contains(reqXML, "<TYPE>Ledger</TYPE>") {
 		for _, l := range s.Ledgers {
-			if strings.Contains(reqXML, `"`+l.Name+`"`) {
+			if matchesName(l.Name) {
 				fmt.Fprintf(&b, `<LEDGER NAME="%s"><NAME>%s</NAME><GUID>%s</GUID><MASTERID>%d</MASTERID><ALTERID>%d</ALTERID><PARENT>%s</PARENT></LEDGER>`,
 					tally.EscapeXMLAttr(l.Name), tally.EscapeXMLText(l.Name), l.GUID, l.MasterID, l.AlterID, tally.EscapeXMLText(l.ParentGroup))
 			}
 		}
 	} else {
 		for _, it := range s.StockItems {
-			if strings.Contains(reqXML, `"`+it.Name+`"`) {
+			if matchesName(it.Name) {
 				fmt.Fprintf(&b, `<STOCKITEM NAME="%s"><NAME>%s</NAME><GUID>%s</GUID><MASTERID>%d</MASTERID><ALTERID>%d</ALTERID><PARENT>%s</PARENT></STOCKITEM>`,
 					tally.EscapeXMLAttr(it.Name), tally.EscapeXMLText(it.Name), it.GUID, it.MasterID, it.AlterID, tally.EscapeXMLText(it.StockGroupName))
 			}

@@ -97,6 +97,7 @@ type VoucherInventoryLine struct {
 	StockItemName        string              `json:"stock_item_name"`
 	IsDeemedPositive     bool                `json:"is_deemed_positive"`
 	Direction            string              `json:"direction,omitempty"` // "out" or "in" (used by stock_journal)
+	IsInward             *bool               `json:"is_inward,omitempty"` // Optional boolean alias for stock_journal direction
 	Rate                 string              `json:"rate"`
 	DiscountPct          string              `json:"discount_pct,omitempty"`
 	ActualQty            string              `json:"actual_qty"`
@@ -297,6 +298,29 @@ func ValidateVoucherRequest(req *VoucherWriteRequest) error {
 	return nil
 }
 
+func resolveStockJournalDirection(item VoucherInventoryLine) string {
+	dir := strings.ToLower(strings.TrimSpace(item.Direction))
+	switch dir {
+	case "inward":
+		return "in"
+	case "outward":
+		return "out"
+	case "":
+		if item.IsInward != nil {
+			if *item.IsInward {
+				return "in"
+			}
+			return "out"
+		}
+		if item.IsDeemedPositive {
+			return "in"
+		}
+		return "out"
+	default:
+		return dir
+	}
+}
+
 func validateStockJournal(req *VoucherWriteRequest) error {
 	if len(req.InventoryEntries) < 2 {
 		return errors.New("stock_journal: requires at least one outflow and one inflow inventory entry")
@@ -307,14 +331,7 @@ func validateStockJournal(req *VoucherWriteRequest) error {
 		if strings.TrimSpace(item.StockItemName) == "" {
 			return fmt.Errorf("stock_journal: line %d missing stock_item_name", idx)
 		}
-		dir := strings.ToLower(strings.TrimSpace(item.Direction))
-		if dir == "" {
-			if item.IsDeemedPositive {
-				dir = "in"
-			} else {
-				dir = "out"
-			}
-		}
+		dir := resolveStockJournalDirection(item)
 		switch dir {
 		case "out":
 			hasOut = true
@@ -605,14 +622,7 @@ func writeInventoryEntry(b *strings.Builder, tag string, item VoucherInventoryLi
 
 func writeStockJournalEntries(b *strings.Builder, items []VoucherInventoryLine) {
 	for _, item := range items {
-		dir := strings.ToLower(strings.TrimSpace(item.Direction))
-		if dir == "" {
-			if item.IsDeemedPositive {
-				dir = "in"
-			} else {
-				dir = "out"
-			}
-		}
+		dir := resolveStockJournalDirection(item)
 		if dir == "out" {
 			item.IsDeemedPositive = false
 			writeInventoryEntry(b, "INVENTORYENTRIESOUT.LIST", item)
@@ -623,11 +633,26 @@ func writeStockJournalEntries(b *strings.Builder, items []VoucherInventoryLine) 
 	}
 }
 
-// LedgerWriteRequest carries fields to create a Party or General Ledger via Import Data -> All Masters.
+func normalizeMasterWriteAction(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "create") {
+		return "Create", nil
+	}
+	if strings.EqualFold(trimmed, "alter") {
+		return "Alter", nil
+	}
+	if strings.EqualFold(trimmed, "delete") {
+		return "", tally.ErrDeleteActionForbidden
+	}
+	return "", fmt.Errorf("master: unsupported action %q (permitted: Create, Alter)", trimmed)
+}
+
+// LedgerWriteRequest carries fields to create or alter a Party or General Ledger via Import Data -> All Masters.
 type LedgerWriteRequest struct {
 	CompanyName         string              `json:"company_name"`
 	Action              string              `json:"action,omitempty"`
 	RemoteID            string              `json:"remote_id"`
+	OriginalName        string              `json:"original_name,omitempty"`
 	Name                string              `json:"name"`
 	Parent              string              `json:"parent"` // e.g. "Sundry Debtors", "Sundry Creditors"
 	IsBillWiseOn        bool                `json:"is_bill_wise_on"`
@@ -646,12 +671,17 @@ type LedgerWriteRequest struct {
 	Profile             tally.SchemaProfile `json:"profile,omitempty"`
 }
 
-// BuildLedgerCreateEnvelope builds version-aware Ledger Import XML (TallyPrime 3.0+ vs ERP 9).
+// BuildLedgerCreateEnvelope builds version-aware Ledger Import XML (TallyPrime 3.0+ vs ERP 9)
+// supporting ACTION="Create" and ACTION="Alter" while hard-blocking ACTION="Delete".
 func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
-	if strings.EqualFold(strings.TrimSpace(req.Action), "delete") {
-		return "", tally.ErrDeleteActionForbidden
+	action, err := normalizeMasterWriteAction(req.Action)
+	if err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(req.CompanyName) == "" || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Parent) == "" {
+	if strings.TrimSpace(req.CompanyName) == "" || strings.TrimSpace(req.Name) == "" {
+		return "", errors.New("ledger: company_name and name are required")
+	}
+	if action == "Create" && strings.TrimSpace(req.Parent) == "" {
 		return "", errors.New("ledger: company_name, name, and parent are required")
 	}
 	if strings.TrimSpace(req.RemoteID) == "" {
@@ -676,6 +706,16 @@ func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
 	if country == "" {
 		country = "India"
 	}
+	attrName := strings.TrimSpace(req.OriginalName)
+	if attrName == "" {
+		attrName = strings.TrimSpace(req.Name)
+	}
+	var cleanedAddress []string
+	for _, line := range req.AddressLines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			cleanedAddress = append(cleanedAddress, trimmed)
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString(`<ENVELOPE>` + "\n")
@@ -688,10 +728,12 @@ func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
 	b.WriteString(`      </REQUESTDESC>` + "\n")
 	b.WriteString(`      <REQUESTDATA>` + "\n")
 	b.WriteString(`        <TALLYMESSAGE xmlns:UDF="TallyUDF">` + "\n")
-	fmt.Fprintf(&b, `          <LEDGER NAME="%s" REMOTEID="%s" ACTION="Create">`+"\n",
-		tally.EscapeXMLAttr(req.Name), tally.EscapeXMLAttr(req.RemoteID))
+	fmt.Fprintf(&b, `          <LEDGER NAME="%s" REMOTEID="%s" ACTION="%s">`+"\n",
+		tally.EscapeXMLAttr(attrName), tally.EscapeXMLAttr(req.RemoteID), action)
 	writeTag(&b, 12, "NAME", req.Name)
-	writeTag(&b, 12, "PARENT", req.Parent)
+	if strings.TrimSpace(req.Parent) != "" {
+		writeTag(&b, 12, "PARENT", req.Parent)
+	}
 	writeTag(&b, 12, "ISBILLWISEON", yesNo(req.IsBillWiseOn))
 	if req.BillCreditPeriod != "" {
 		writeTag(&b, 12, "BILLCREDITPERIOD", req.BillCreditPeriod)
@@ -712,9 +754,9 @@ func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
 			writeTag(&b, 14, "APPLICABLEFROM", appFrom)
 		}
 		writeTag(&b, 14, "MAILINGNAME", req.Name)
-		if len(req.AddressLines) > 0 {
+		if len(cleanedAddress) > 0 {
 			b.WriteString("              <ADDRESS.LIST TYPE=\"String\">\n")
-			for _, line := range req.AddressLines {
+			for _, line := range cleanedAddress {
 				writeTag(&b, 16, "ADDRESS", line)
 			}
 			b.WriteString("              </ADDRESS.LIST>\n")
@@ -749,9 +791,9 @@ func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
 		}
 	} else {
 		// Tally.ERP 9 / TallyPrime <= 2.1 flat layout.
-		if len(req.AddressLines) > 0 {
+		if len(cleanedAddress) > 0 {
 			b.WriteString("            <ADDRESS.LIST TYPE=\"String\">\n")
-			for _, line := range req.AddressLines {
+			for _, line := range cleanedAddress {
 				writeTag(&b, 14, "ADDRESS", line)
 			}
 			b.WriteString("            </ADDRESS.LIST>\n")
@@ -780,11 +822,12 @@ func BuildLedgerCreateEnvelope(req LedgerWriteRequest) (string, error) {
 	return b.String(), nil
 }
 
-// StockItemWriteRequest carries fields to create a Stock Item master via Import Data -> All Masters.
+// StockItemWriteRequest carries fields to create or alter a Stock Item master via Import Data -> All Masters.
 type StockItemWriteRequest struct {
 	CompanyName     string              `json:"company_name"`
 	Action          string              `json:"action,omitempty"`
 	RemoteID        string              `json:"remote_id"`
+	OriginalName    string              `json:"original_name,omitempty"`
 	Name            string              `json:"name"`
 	Parent          string              `json:"parent"`
 	BaseUnits       string              `json:"base_units"`
@@ -799,14 +842,19 @@ type StockItemWriteRequest struct {
 	Profile         tally.SchemaProfile `json:"profile,omitempty"`
 }
 
-// BuildStockItemCreateEnvelope emits StockItem Import XML preserving &#4; Applicable and &#4; Any
+// BuildStockItemCreateEnvelope emits StockItem Import XML supporting ACTION="Create" and
+// ACTION="Alter" (hard-blocking ACTION="Delete"), preserving &#4; Applicable and &#4; Any
 // SysName prefixes, placing HSNDETAILS.LIST strictly after GSTDETAILS.LIST on TallyPrime 3.0+
 // and embedding HSNCODE inside GSTDETAILS.LIST on Tally.ERP 9.
 func BuildStockItemCreateEnvelope(req StockItemWriteRequest) (string, error) {
-	if strings.EqualFold(strings.TrimSpace(req.Action), "delete") {
-		return "", tally.ErrDeleteActionForbidden
+	action, err := normalizeMasterWriteAction(req.Action)
+	if err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(req.CompanyName) == "" || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.BaseUnits) == "" {
+	if strings.TrimSpace(req.CompanyName) == "" || strings.TrimSpace(req.Name) == "" {
+		return "", errors.New("stock_item: company_name and name are required")
+	}
+	if action == "Create" && strings.TrimSpace(req.BaseUnits) == "" {
 		return "", errors.New("stock_item: company_name, name, and base_units are required")
 	}
 	if strings.TrimSpace(req.RemoteID) == "" {
@@ -830,6 +878,10 @@ func BuildStockItemCreateEnvelope(req StockItemWriteRequest) (string, error) {
 		taxability = "Taxable"
 	}
 	halfRate := req.IGSTRate / 2.0
+	attrName := strings.TrimSpace(req.OriginalName)
+	if attrName == "" {
+		attrName = strings.TrimSpace(req.Name)
+	}
 
 	var b strings.Builder
 	b.WriteString(`<ENVELOPE>` + "\n")
@@ -842,13 +894,15 @@ func BuildStockItemCreateEnvelope(req StockItemWriteRequest) (string, error) {
 	b.WriteString(`      </REQUESTDESC>` + "\n")
 	b.WriteString(`      <REQUESTDATA>` + "\n")
 	b.WriteString(`        <TALLYMESSAGE xmlns:UDF="TallyUDF">` + "\n")
-	fmt.Fprintf(&b, `          <STOCKITEM NAME="%s" REMOTEID="%s" ACTION="Create">`+"\n",
-		tally.EscapeXMLAttr(req.Name), tally.EscapeXMLAttr(req.RemoteID))
+	fmt.Fprintf(&b, `          <STOCKITEM NAME="%s" REMOTEID="%s" ACTION="%s">`+"\n",
+		tally.EscapeXMLAttr(attrName), tally.EscapeXMLAttr(req.RemoteID), action)
 	writeTag(&b, 12, "NAME", req.Name)
 	if req.Parent != "" {
 		writeTag(&b, 12, "PARENT", req.Parent)
 	}
-	writeTag(&b, 12, "BASEUNITS", req.BaseUnits)
+	if strings.TrimSpace(req.BaseUnits) != "" {
+		writeTag(&b, 12, "BASEUNITS", req.BaseUnits)
+	}
 	if req.PartNo != "" {
 		b.WriteString("            <MAILINGNAME.LIST TYPE=\"String\">\n")
 		writeTag(&b, 14, "MAILINGNAME", req.PartNo)
@@ -953,7 +1007,7 @@ func defaultTallyVoucherType(et VoucherEntityType) (string, bool) {
 
 func isDefaultInvoiceEntity(et VoucherEntityType) bool {
 	switch et {
-	case VoucherSalesInvoice, VoucherQuotation, VoucherSalesOrder, VoucherDeliveryNote,
+	case VoucherSales, VoucherSalesInvoice, VoucherQuotation, VoucherSalesOrder, VoucherDeliveryNote,
 		VoucherCreditNote, VoucherPurchase, VoucherPurchaseOrder, VoucherReceiptNote, VoucherDebitNote:
 		return true
 	default:

@@ -171,6 +171,28 @@ func (r *ImportResult) ValidateCreate() error {
 	return nil
 }
 
+// ValidateAlter strictly verifies all 7 counters for a single ACTION="Alter" write:
+// ALTERED==1 and CREATED==DELETED==IGNORED==ERRORS==CANCELLED==EXCEPTIONS==0 with zero LINEERROR.
+func (r *ImportResult) ValidateAlter() error {
+	if r == nil {
+		return errors.New("tally import: nil ImportResult")
+	}
+	if len(r.LineErrors) > 0 {
+		return fmt.Errorf("tally import alter failed: %s", strings.Join(r.LineErrors, "; "))
+	}
+	if r.Exceptions > 0 {
+		return fmt.Errorf("%w: alter exceptions=%d", ErrSilentImportException, r.Exceptions)
+	}
+	if r.Errors > 0 {
+		return fmt.Errorf("tally import alter reported errors=%d", r.Errors)
+	}
+	if r.Altered != 1 || r.Created != 0 || r.Deleted != 0 || r.Ignored != 0 || r.Cancelled != 0 {
+		return fmt.Errorf("tally import alter unexpected counters: created=%d altered=%d deleted=%d ignored=%d cancelled=%d exceptions=%d",
+			r.Created, r.Altered, r.Deleted, r.Ignored, r.Cancelled, r.Exceptions)
+	}
+	return nil
+}
+
 // ValidateCancel strictly enforces TallyPrime's empirically verified ACTION="Cancel" counter law:
 // ALTERED==1 and CANCELLED==0 (with CREATED==DELETED==IGNORED==ERRORS==EXCEPTIONS==0 and zero LINEERROR).
 func (r *ImportResult) ValidateCancel() error {

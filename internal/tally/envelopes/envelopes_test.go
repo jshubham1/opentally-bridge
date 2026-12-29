@@ -354,3 +354,105 @@ func TestMastersAndSafeCancelBuilders(t *testing.T) {
 		t.Fatalf("unexpected cancel XML: %s", cancelXML)
 	}
 }
+
+func TestVoucherSalesInvoiceViewMasterAlterAndStockJournalIsInward(t *testing.T) {
+	// 1. VoucherSales ("sales") with InventoryEntries MUST emit Invoice Voucher View + ISINVOICE=Yes!
+	salesXML, err := envelopes.BuildVoucherCreateEnvelope(envelopes.VoucherWriteRequest{
+		CompanyName:      "Demo Co",
+		CompanyStateCode: "08",
+		EntityType:       envelopes.VoucherSales,
+		RemoteID:         "ot-1-sales-item-01",
+		Date:             "20260620",
+		PartyLedgerName:  "Buyer A",
+		PartyGSTIN:       "08AABCS1429B1ZU",
+		PlaceOfSupply:    "Rajasthan",
+		LedgerEntries: []envelopes.VoucherLedgerLeg{
+			{LedgerName: "Buyer A", IsDeemedPositive: true, IsPartyLedger: true, AmountPaise: -1180000},
+			{LedgerName: "Output CGST 9%", IsDeemedPositive: false, TaxComponent: "cgst", AmountPaise: 90000},
+			{LedgerName: "Output SGST 9%", IsDeemedPositive: false, TaxComponent: "sgst", AmountPaise: 90000},
+		},
+		InventoryEntries: []envelopes.VoucherInventoryLine{
+			{StockItemName: "Handle Set", IsDeemedPositive: false, Rate: "1000.00/Set", ActualQty: "10 Set", BilledQty: "10 Set", AccountingLedgerName: "Sales Accounts", AmountPaise: 1000000},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVoucherCreateEnvelope(sales) failed: %v", err)
+	}
+	for _, want := range []string{
+		`OBJVIEW="Invoice Voucher View"`,
+		`<ISINVOICE>Yes</ISINVOICE>`,
+		`<PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW>`,
+		`<LEDGERENTRIES.LIST>`,
+		`<ALLINVENTORYENTRIES.LIST>`,
+	} {
+		if !strings.Contains(salesXML, want) {
+			t.Fatalf("sales item invoice missing %s:\n%s", want, salesXML)
+		}
+	}
+
+	// 2. Ledger & StockItem ACTION="Alter" supported while ACTION="Delete" remains hard-blocked!
+	alterLedXML, err := envelopes.BuildLedgerCreateEnvelope(envelopes.LedgerWriteRequest{
+		CompanyName:  "Demo Co",
+		Action:       "alter",
+		RemoteID:     "ot-led-alter-1",
+		Name:         "Buyer A",
+		Parent:       "Sundry Debtors",
+		AddressLines: []string{"Plot 14, Industrial Area", "  ", "Jaipur 302020"},
+		GSTIN:        "08AABCS1429B1ZU",
+		Profile:      tally.SchemaPrime3Plus,
+	})
+	if err != nil {
+		t.Fatalf("BuildLedgerCreateEnvelope(alter) failed: %v", err)
+	}
+	if !strings.Contains(alterLedXML, `ACTION="Alter"`) || !strings.Contains(alterLedXML, "<GSTIN>08AABCS1429B1ZU</GSTIN>") || !strings.Contains(alterLedXML, "<ADDRESS>Plot 14, Industrial Area</ADDRESS>") {
+		t.Fatalf("unexpected alter ledger XML:\n%s", alterLedXML)
+	}
+	if _, err := envelopes.BuildLedgerCreateEnvelope(envelopes.LedgerWriteRequest{
+		CompanyName: "Demo Co", Action: "Delete", RemoteID: "ot-led-del", Name: "Buyer A", Parent: "Sundry Debtors",
+	}); !errors.Is(err, tally.ErrDeleteActionForbidden) {
+		t.Fatalf("expected ErrDeleteActionForbidden on ledger delete, got %v", err)
+	}
+
+	alterItemXML, err := envelopes.BuildStockItemCreateEnvelope(envelopes.StockItemWriteRequest{
+		CompanyName: "Demo Co",
+		Action:      "alter",
+		RemoteID:    "ot-si-alter-1",
+		Name:        "Handle Set",
+		BaseUnits:   "Set",
+		GSTApplicable: true,
+		IGSTRate:    18,
+		HSNCode:     "83024110",
+		Profile:     tally.SchemaPrime3Plus,
+	})
+	if err != nil {
+		t.Fatalf("BuildStockItemCreateEnvelope(alter) failed: %v", err)
+	}
+	if !strings.Contains(alterItemXML, `ACTION="Alter"`) {
+		t.Fatalf("expected ACTION=Alter on stock item XML:\n%s", alterItemXML)
+	}
+	if _, err := envelopes.BuildStockItemCreateEnvelope(envelopes.StockItemWriteRequest{
+		CompanyName: "Demo Co", Action: "delete", RemoteID: "ot-si-del", Name: "Handle Set", BaseUnits: "Set",
+	}); !errors.Is(err, tally.ErrDeleteActionForbidden) {
+		t.Fatalf("expected ErrDeleteActionForbidden on stock_item delete, got %v", err)
+	}
+
+	// 3. Stock Journal supports is_inward boolean without Direction string!
+	boolTrue := true
+	boolFalse := false
+	sjXML, err := envelopes.BuildVoucherCreateEnvelope(envelopes.VoucherWriteRequest{
+		CompanyName: "Demo Co",
+		EntityType:  envelopes.VoucherStockJournal,
+		RemoteID:    "ot-sj-inward-1",
+		Date:        "20260624",
+		InventoryEntries: []envelopes.VoucherInventoryLine{
+			{StockItemName: "Handle Set", IsInward: &boolFalse, ActualQty: "4 Set", BilledQty: "4 Set", AmountPaise: 400000},
+			{StockItemName: "Handle Set", IsInward: &boolTrue, ActualQty: "4 Set", BilledQty: "4 Set", AmountPaise: -400000},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVoucherCreateEnvelope(stock_journal is_inward) failed: %v", err)
+	}
+	if !strings.Contains(sjXML, "<INVENTORYENTRIESOUT.LIST>") || !strings.Contains(sjXML, "<INVENTORYENTRIESIN.LIST>") {
+		t.Fatalf("expected OUT and IN lists on stock_journal:\n%s", sjXML)
+	}
+}

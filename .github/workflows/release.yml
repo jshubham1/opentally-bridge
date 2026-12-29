@@ -19,6 +19,9 @@ jobs:
   release-windows:
     name: Build, Sign & Publish Windows Release
     runs-on: windows-latest
+    env:
+      ENABLE_AZURE_SIGNING: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ACCOUNT != '' }}
+      ENABLE_SIGNPATH_SIGNING: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,7 +67,7 @@ jobs:
           go build -trimpath -ldflags="$ldflags" -o dist\opentally-bridge.exe .\cmd\opentally-bridge
 
       - name: Azure login for optional Azure Trusted Signing
-        if: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ACCOUNT != '' }}
+        if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -72,7 +75,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign opentally-bridge.exe (Optional — Azure Trusted Signing)
-        if: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ACCOUNT != '' }}
+        if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
         uses: azure/trusted-signing-action@v0.5.7
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -103,7 +106,7 @@ jobs:
           Copy-Item "dist\opentally-bridge-setup-$ver.exe" "dist\opentally-bridge-setup.exe" -Force
 
       - name: Sign installer executables (Optional — Azure Trusted Signing)
-        if: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ACCOUNT != '' }}
+        if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
         uses: azure/trusted-signing-action@v0.5.7
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -116,7 +119,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: Submit signing request (Optional — SignPath.io OSS Signing)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ env.ENABLE_SIGNPATH_SIGNING == 'true' }}
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
