@@ -37,11 +37,12 @@ jobs:
       - name: Pure-Go zero-CGO test suite
         run: CGO_ENABLED=0 go test -count=1 ./...
 
-      - name: Windows amd64 vet & cross-compile check
+      - name: Windows amd64 vet, PE resources & cross-compile check
         run: |
           mkdir -p dist
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/opentally-bridge.exe ./cmd/opentally-bridge
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" -o dist/opentally-bridge.exe ./cmd/opentally-bridge
+          CGO_ENABLED=0 go run ./cmd/genwinres -verify dist/opentally-bridge.exe
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mocktally-server.exe ./cmd/mocktally-server
           cd dist && sha256sum opentally-bridge.exe > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt
 
@@ -65,14 +66,15 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
-      - name: Build Windows amd64 binary
+      - name: Build and verify Windows amd64 binary
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\opentally-bridge.exe .\cmd\opentally-bridge
+          go build -trimpath -ldflags="-H=windowsgui" -o dist\opentally-bridge.exe .\cmd\opentally-bridge
+          go run ./cmd/genwinres -verify dist\opentally-bridge.exe
 
       - name: Ensure Inno Setup 6 is available
         shell: pwsh

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dry-run version (e.g. 1.0.0) without creating a GitHub Release"
+        description: "Dry-run version (e.g. 1.0.2) without creating a GitHub Release"
         required: false
-        default: "1.0.0-rc1"
+        default: "1.0.2-rc1"
 
 permissions:
   contents: write
@@ -29,24 +29,40 @@ jobs:
       - name: Resolve release version
         id: meta
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
             $publish = "true"
+            $releaseExists = "false"
+            gh release view "$env:GITHUB_REF_NAME" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              $releaseExists = "true"
+            }
           } else {
             $ver = "${{ github.event.inputs.version }}"
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0-rc1" }
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.2-rc1" }
             $publish = "false"
+            $releaseExists = "false"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Release version: $ver (publish=$publish)"
+          "release_exists=$releaseExists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release version: $ver (publish=$publish, release_exists=$releaseExists)"
 
       - name: Set up Go 1.24
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
           cache: true
+
+      - name: Generate Windows PE resources (VersionInfo, Manifest, Icon)
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          $ver = "${{ steps.meta.outputs.version }}"
+          go run ./cmd/genwinres -version "$ver" -out cmd\opentally-bridge\rsrc_windows_amd64.syso
 
       - name: Verify vet and tests (CGO_ENABLED=0)
         shell: pwsh
@@ -55,18 +71,19 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
-      - name: Build Windows amd64 binary
+      - name: Build hardened Windows amd64 binary (unstripped + PE resources)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $ver = "${{ steps.meta.outputs.version }}"
-          $ldflags = "-s -w -H=windowsgui -X github.com/opentally/opentally-bridge/internal/config.AgentVersion=$ver"
+          $ldflags = "-H=windowsgui -X github.com/opentally/opentally-bridge/internal/config.AgentVersion=$ver"
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           go build -trimpath -ldflags="$ldflags" -o dist\opentally-bridge.exe .\cmd\opentally-bridge
+          go run ./cmd/genwinres -verify dist\opentally-bridge.exe
 
-      - name: Azure login for optional Azure Trusted Signing
+      - name: Azure login for optional Azure Artifact Signing
         if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
         uses: azure/login@v2
         with:
@@ -74,18 +91,24 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign opentally-bridge.exe (Optional — Azure Trusted Signing)
+      - name: Sign opentally-bridge.exe (Optional — Azure Artifact Signing)
         if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
-        uses: azure/trusted-signing-action@v0.5.7
-        with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
-          files-folder: dist
-          files-folder-filter: opentally-bridge.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ vars.AZURE_CERT_PROFILE }}
+        run: |
+          Install-Module -Name TrustedSigning -Force -Scope CurrentUser -AllowClobber
+          Invoke-TrustedSigning `
+            -Endpoint $env:AZURE_SIGNING_ENDPOINT `
+            -CodeSigningAccountName $env:AZURE_SIGNING_ACCOUNT `
+            -CertificateProfileName $env:AZURE_CERT_PROFILE `
+            -FilesFolder (Resolve-Path "dist").Path `
+            -FilesFolderFilter "opentally-bridge.exe" `
+            -FileDigest "SHA256" `
+            -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+            -TimestampDigest "SHA256"
 
       - name: Ensure Inno Setup 6 is available
         shell: pwsh
@@ -105,18 +128,23 @@ jobs:
           iscc.exe /DAppVersion=$ver /DSourceBin=..\dist\opentally-bridge.exe installer\opentally-bridge.iss
           Copy-Item "dist\opentally-bridge-setup-$ver.exe" "dist\opentally-bridge-setup.exe" -Force
 
-      - name: Sign installer executables (Optional — Azure Trusted Signing)
+      - name: Sign installer executables (Optional — Azure Artifact Signing)
         if: ${{ env.ENABLE_AZURE_SIGNING == 'true' }}
-        uses: azure/trusted-signing-action@v0.5.7
-        with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
-          files-folder: dist
-          files-folder-filter: opentally-bridge-setup*.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ vars.AZURE_CERT_PROFILE }}
+        run: |
+          Invoke-TrustedSigning `
+            -Endpoint $env:AZURE_SIGNING_ENDPOINT `
+            -CodeSigningAccountName $env:AZURE_SIGNING_ACCOUNT `
+            -CertificateProfileName $env:AZURE_CERT_PROFILE `
+            -FilesFolder (Resolve-Path "dist").Path `
+            -FilesFolderFilter "opentally-bridge-setup*.exe" `
+            -FileDigest "SHA256" `
+            -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+            -TimestampDigest "SHA256"
 
       - name: Submit signing request (Optional — SignPath.io OSS Signing)
         if: ${{ env.ENABLE_SIGNPATH_SIGNING == 'true' }}
@@ -158,8 +186,8 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: ${{ steps.meta.outputs.publish == 'true' }}
+      - name: Publish new GitHub Release
+        if: ${{ steps.meta.outputs.publish == 'true' && steps.meta.outputs.release_exists != 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -168,3 +196,15 @@ jobs:
             dist/opentally-bridge-setup-${{ steps.meta.outputs.version }}.exe
             dist/opentally-bridge-setup.exe
             dist/SHA256SUMS.txt
+
+      - name: Attach Windows installers to existing GitHub Release
+        if: ${{ steps.meta.outputs.publish == 'true' && steps.meta.outputs.release_exists == 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          gh release upload "$env:GITHUB_REF_NAME" `
+            "dist\opentally-bridge-setup-$ver.exe" `
+            "dist\opentally-bridge-setup.exe" `
+            --clobber

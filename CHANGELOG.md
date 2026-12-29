@@ -4,6 +4,20 @@ All notable changes to **OpenTally Bridge** (`opentally-bridge`) are documented 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-29
+
+### Changed
+
+- **Windows Defender / SmartScreen False-Positive Hardening:** Removed `-s -w` stripping from Windows release builds (`-H=windowsgui` only) so standard Go symbol/PCLNTAB metadata remains intact for AV ML classifiers, and embedded authentic PE resources (`RT_ICON` 16/32/48/256 emerald-and-slate shield icon, `RT_GROUP_ICON`, `VS_VERSIONINFO`, and `asInvoker` + `PerMonitorV2` + UTF-8 `RT_MANIFEST`) via a zero-dependency pure-Go COFF `.syso` generator (`cmd/genwinres`).
+- **Windows Tray Icon & Shutdown Reliability:** Loaded the embedded application icon (`RT_GROUP_ICON` ID 1) in the Win32 system tray and fixed a startup/shutdown race in `internal/tray` when `Stop()` or context cancellation races with `CreateWindowExW` on Windows.
+- **CI & Release Workflows:** Fixed Windows CI tests in `internal/tray/tray_test.go`, verified embedded PE resources and vendor-neutrality in CI, and replaced the unresolvable `azure/trusted-signing-action@v0.5.7` reference in `.github/workflows/release.yml` with PowerShell-based optional Azure Artifact Signing.
+
+## [1.0.1] - 2026-12-29
+
+### Added
+
+- **Item Invoice, Ledger, Agst-Ref & Scheduled Backup Parity:** Added full stock-item invoice and bill-by-bill `Agst Ref` outbox support, server-triggered scheduled cloud backup execution with retry cooldowns, and release workflow improvements.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added

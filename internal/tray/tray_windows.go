@@ -126,9 +126,18 @@ type notifyIconDataW struct {
 }
 
 var (
-	activeTrayMu sync.RWMutex
-	activeTrays  = make(map[windows.Handle]*winTrayController)
+	activeTrayMu    sync.RWMutex
+	activeTrays     = make(map[windows.Handle]*winTrayController)
+	wndProcOnce     sync.Once
+	wndProcCallback uintptr
 )
+
+func getTrayWndProc() uintptr {
+	wndProcOnce.Do(func() {
+		wndProcCallback = syscall.NewCallback(trayWndProc)
+	})
+	return wndProcCallback
+}
 
 type winTrayController struct {
 	mu      sync.Mutex
@@ -152,6 +161,14 @@ func New(initial Status, cb Callbacks) Controller {
 
 // Run creates the hidden message window, installs the tray icon, and runs the Win32 message loop.
 func (t *winTrayController) Run(ctx context.Context) error {
+	t.mu.Lock()
+	if t.stopped || ctx.Err() != nil {
+		t.stopped = true
+		t.mu.Unlock()
+		return nil
+	}
+	t.mu.Unlock()
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -165,10 +182,14 @@ func (t *winTrayController) Run(ctx context.Context) error {
 		return err
 	}
 
-	hIcon, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
+	// Prefer the embedded RT_GROUP_ICON resource (ID 1); fall back to IDI_APPLICATION in tests.
+	hIcon, _, _ := procLoadIconW.Call(hInst, 1)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(0, uintptr(idiApplication))
+	}
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		LpfnWndProc:   syscall.NewCallback(trayWndProc),
+		LpfnWndProc:   getTrayWndProc(),
 		HInstance:     windows.Handle(hInst),
 		HIcon:         windows.Handle(hIcon),
 		LpszClassName: className,
@@ -187,11 +208,6 @@ func (t *winTrayController) Run(ctx context.Context) error {
 	}
 	hwnd := windows.Handle(hwndRaw)
 
-	t.mu.Lock()
-	t.hwnd = hwnd
-	t.icon = windows.Handle(hIcon)
-	t.mu.Unlock()
-
 	activeTrayMu.Lock()
 	activeTrays[hwnd] = t
 	activeTrayMu.Unlock()
@@ -199,6 +215,22 @@ func (t *winTrayController) Run(ctx context.Context) error {
 		activeTrayMu.Lock()
 		delete(activeTrays, hwnd)
 		activeTrayMu.Unlock()
+	}()
+
+	t.mu.Lock()
+	if t.stopped || ctx.Err() != nil {
+		t.stopped = true
+		t.mu.Unlock()
+		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
+		return nil
+	}
+	t.hwnd = hwnd
+	t.icon = windows.Handle(hIcon)
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.hwnd = 0
+		t.mu.Unlock()
 	}()
 
 	if err := t.addOrModifyIcon(nimAdd); err != nil {
@@ -249,9 +281,10 @@ func (t *winTrayController) UpdateStatus(st Status) {
 func (t *winTrayController) Stop() {
 	t.mu.Lock()
 	hwnd := t.hwnd
+	alreadyStopped := t.stopped
 	t.stopped = true
 	t.mu.Unlock()
-	if hwnd != 0 {
+	if hwnd != 0 && !alreadyStopped {
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
 	}
 }
