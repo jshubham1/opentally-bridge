@@ -1,0 +1,25 @@
+# Build & release artifacts
+dist/
+*.exe
+/opentally-bridge
+/mocktally-server
+
+# Local runtime state & databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.otbak
+.mocktally-data/
+
+# Environment & secrets
+.env
+.env.*
+
+# Test & coverage outputs
+coverage.out
+*.test
+
+# OS metadata
+.DS_Store
+Thumbs.db

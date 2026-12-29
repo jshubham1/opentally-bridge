@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="{{.CSRFToken}}">
+<title>OpenTally Bridge — Local Console</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">OpenTally Bridge <span class="muted" style="color:#94a3b8;">v{{.Version}}</span></div>
+  <nav>
+    <a href="/">Dashboard</a>
+    <a href="/pair">Pair PC</a>
+    <a href="/restore">Side-by-Side Restore</a>
+    <a href="/recovery-card" target="_blank">Recovery Card</a>
+    <a href="/api/diagnostics/bundle">Download Diagnostics</a>
+  </nav>
+</header>
+<main>
+  <section class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div>
+        <h1>4-Point Live Self-Diagnosis</h1>
+        <p class="muted">Loopback-only console (127.0.0.1) &middot; Host/Origin &amp; CSRF protected &middot; {{if .Paired}}Paired (Agent #{{.AgentID}}){{else}}Not Paired Yet{{end}}</p>
+      </div>
+      <span class="pill {{.Diagnostics.OverallStatus}}">{{.Diagnostics.OverallStatus}}</span>
+    </div>
+    <div class="grid-2" style="margin-top:12px;">
+      {{range .Diagnostics.Checks}}
+      <div class="check">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>{{.Title}}</strong>
+          <span class="pill {{.Status}}">{{.Status}}</span>
+        </div>
+        <p class="muted" style="margin:6px 0 0;">{{.Detail}}</p>
+        {{if .Guide}}<div class="guide">{{.Guide}}</div>{{end}}
+      </div>
+      {{end}}
+    </div>
+    <div class="row">
+      <button type="button" onclick="callAction('/api/sync')">Sync Now</button>
+      <button type="button" class="secondary" onclick="callAction('/api/reconcile')">Reconcile Now</button>
+      <button type="button" class="secondary" onclick="callAction('/api/backup')">Take Encrypted Backup Now</button>
+      <a class="btn secondary" href="/api/diagnostics/bundle">Export PII-Redacted Diagnostic Bundle</a>
+    </div>
+    <pre id="action-out" class="output"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Power Configuration (Tally Port, Cadence &amp; Data Folder Override)</h2>
+    <form id="cfg-form" onsubmit="saveConfig(event)">
+      <div class="grid-2">
+        <div>
+          <label for="tally_host">Tally Host (IPv4 Loopback)</label>
+          <input id="tally_host" name="tally_host" type="text" value="{{.Config.TallyHost}}" required>
+        </div>
+        <div>
+          <label for="tally_port">Tally XML Port</label>
+          <input id="tally_port" name="tally_port" type="number" min="1" max="65535" value="{{.Config.TallyPort}}" required>
+        </div>
+        <div>
+          <label for="poll_interval_seconds">Sync Poll Interval (seconds)</label>
+          <input id="poll_interval_seconds" name="poll_interval_seconds" type="number" min="5" value="{{.Config.PollIntervalSeconds}}" required>
+        </div>
+        <div>
+          <label for="company_identity_hash">Target Company for Folder Override</label>
+          <select id="company_identity_hash" name="company_identity_hash" style="width:100%;padding:9px 11px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;background:#fff;">
+            <option value="">Default / Single Company</option>
+            {{range .Companies}}
+            <option value="{{.IdentityHash}}">{{.CompanyNumber}} — {{.CompanyName}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div>
+          <label for="folder_override">Tally Company Data Folder Override (Optional)</label>
+          <input id="folder_override" name="folder_override" type="text" placeholder="C:\Users\Public\TallyPrime\Data\100001">
+        </div>
+      </div>
+      <div class="row">
+        <button type="submit">Save Configuration</button>
+        <button type="button" class="secondary" onclick="verifyFolder()">Verify Folder</button>
+      </div>
+    </form>
+    <pre id="cfg-out" class="output"></pre>
+  </section>
+
+  {{if .Companies}}
+  <section class="card">
+    <h2>Synced Tally Companies</h2>
+    <table>
+      <thead>
+        <tr><th>Company #</th><th>Name</th><th>AltMstId</th><th>AltVchId</th><th>Last Synced</th></tr>
+      </thead>
+      <tbody>
+        {{range .Companies}}
+        <tr>
+          <td>{{.CompanyNumber}}</td>
+          <td>{{.CompanyName}}</td>
+          <td>{{.LastMasterAlterID}}</td>
+          <td>{{.LastVoucherAlterID}}</td>
+          <td>{{.LastSyncedAt}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </section>
+  {{end}}
+</main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+async function callAction(url) {
+  const out = document.getElementById('action-out');
+  out.style.display = 'block';
+  out.textContent = 'Running ' + url + '...';
+  try {
+    const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}' });
+    out.textContent = JSON.stringify(await resp.json(), null, 2);
+  } catch (e) { out.textContent = String(e); }
+}
+async function saveConfig(ev) {
+  ev.preventDefault();
+  const out = document.getElementById('cfg-out');
+  out.style.display = 'block';
+  const payload = {
+    tally_host: document.getElementById('tally_host').value,
+    tally_port: Number(document.getElementById('tally_port').value),
+    poll_interval_seconds: Number(document.getElementById('poll_interval_seconds').value),
+    company_identity_hash: document.getElementById('company_identity_hash').value,
+    folder_override: document.getElementById('folder_override').value
+  };
+  const resp = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(payload) });
+  out.textContent = JSON.stringify(await resp.json(), null, 2);
+}
+async function verifyFolder() {
+  const out = document.getElementById('cfg-out');
+  out.style.display = 'block';
+  const folder = document.getElementById('folder_override').value;
+  const resp = await fetch('/api/verify-folder', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify({ folder }) });
+  out.textContent = JSON.stringify(await resp.json(), null, 2);
+}
+</script>
+</body>
+</html>

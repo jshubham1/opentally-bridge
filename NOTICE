@@ -1,0 +1,35 @@
+OpenTally Bridge
+Copyright (c) 2026 OpenTally Contributors
+
+This software is a clean-room implementation written in Go under the MIT License
+using Tally's official XML-over-HTTP and inline TDL interfaces.
+
+Architectural Pattern Attributions (Clean-Room):
+
+- ComplyEaze/bridge (Apache-2.0):
+  BOM-prefixed UTF-16LE encoding and bounded streaming UTF-8/UTF-16 decoding,
+  O(n) bounded XML 1.0 C0/&#4; sanitization, strict 8-digit ASCII TallyDate
+  validation against TDL quote injection, explicit Company FETCH with paired
+  CompanyBookExtent bracketing, 500ms minimum request spacing, asymmetric retry
+  policies, P&L (PLAMT) vs Balance Sheet (BSNAME/BSAMT) response normalization,
+  series-level VOUCHERNUMBERSERIES.* numbering inspection, and ACTION="Cancel"
+  counter/read-back verification semantics.
+
+- dhananjay1405/tally-database-loader (MIT):
+  Hardware/GST TDL field extraction patterns, two-level $AltMstId/$AltVchId
+  change detection, lightweight (GUID, AlterId) hard-delete reconciliation
+  sweeps, date-aggregated voucher count batching, and Automatic voucher
+  numbering shift reconciliation.
+
+- GreenHacker420/tally-sync-ts & Accounting-Companion/TallyConnector:
+  Single-flight priority bulkhead design (WRITE > LIGHT_READ > HEAVY_READ),
+  $$CurrentSimpleCompany half-open recovery probe and Group-Company guard,
+  lease-fenced POSTING -> VERIFYING outbox crash recovery, integer-paise
+  zero-sum validation, deterministic GUID pre-check/read-back verification,
+  and backup-rollback cursor detection.
+
+- Forgesaroj/tally-mock-server (MIT):
+  Deterministic local HTTP Mock Tally Server architecture for zero-Tally CI.
+
+- Restic / Kopia (BSD-2-Clause / Apache-2.0):
+  Pure-Go (CGO_ENABLED=0) Windows Volume Shadow Copy COM binding patterns.

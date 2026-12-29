@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="{{.CSRFToken}}">
+<title>OpenTally Bridge — 1-Click Side-by-Side Restore</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">OpenTally Bridge <span class="muted" style="color:#94a3b8;">v{{.Version}}</span></div>
+  <nav>
+    <a href="/">Dashboard</a>
+    <a href="/pair">Pair PC</a>
+    <a href="/restore">Side-by-Side Restore</a>
+  </nav>
+</header>
+<main>
+  <section class="card">
+    <h1>1-Click Side-by-Side Encrypted Backup Restore</h1>
+    <div class="notice">Restores strictly into a fresh non-colliding company number folder (starting at <code>900001\</code>). Your live Tally data folder is <strong>never</strong> overwritten, and every restored file is verified against its <code>manifest.json</code> SHA-256 digest.</div>
+    <p class="muted">
+      {{if .HasLocalRecoveryKey}}Local protected Recovery Key loaded (Fingerprint: <code>{{.RecoveryKeyFingerprint}}</code>). Leave Recovery Key blank to use it, or enter a different Emergency Recovery Card key below.{{else}}No local Recovery Key stored on this PC yet — enter the key from your Emergency Recovery Card.{{end}}
+    </p>
+    <form id="restore-form" onsubmit="submitRestore(event)">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label for="backup_uuid">Cloud Backup UUID (for 1-Click Cloud Restore)</label>
+      <input id="backup_uuid" name="backup_uuid" type="text" value="{{.BackupUUID}}" placeholder="e.g. 550e8400-e29b-41d4-a716-446655440000">
+
+      <label for="file_path">OR Local .otbak File Path</label>
+      <input id="file_path" name="file_path" type="text" placeholder="C:\Backups\company-2026-12-29.otbak">
+
+      <label for="recovery_key">Recovery Key (OTBK-XXXX-XXXX-XXXX-XXXX-XXXX)</label>
+      <input id="recovery_key" name="recovery_key" type="password" placeholder="{{if .HasLocalRecoveryKey}}Leave blank to use saved DPAPI key{{else}}OTBK-XXXX-XXXX-XXXX-XXXX-XXXX{{end}}">
+
+      <label for="dest_root">Tally Data Root Folder</label>
+      <input id="dest_root" name="dest_root" type="text" value="{{.DefaultDestRoot}}" required>
+
+      <div class="row">
+        <button type="submit">Verify &amp; Restore Side-by-Side</button>
+        <a class="btn secondary" href="/">Back to Dashboard</a>
+      </div>
+    </form>
+    <pre id="restore-out" class="output"></pre>
+  </section>
+</main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+async function submitRestore(ev) {
+  ev.preventDefault();
+  const out = document.getElementById('restore-out');
+  out.style.display = 'block';
+  out.textContent = 'Verifying ciphertext SHA-256, decrypting frames, and checking per-file manifest hashes...';
+  const payload = {
+    backup_uuid: document.getElementById('backup_uuid').value,
+    file_path: document.getElementById('file_path').value,
+    recovery_key: document.getElementById('recovery_key').value,
+    dest_root: document.getElementById('dest_root').value
+  };
+  const resp = await fetch('/api/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload)
+  });
+  out.textContent = JSON.stringify(await resp.json(), null, 2);
+}
+</script>
+</body>
+</html>

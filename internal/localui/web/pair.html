@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="{{.CSRFToken}}">
+<title>OpenTally Bridge — Pair This PC</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">OpenTally Bridge <span class="muted" style="color:#94a3b8;">v{{.Version}}</span></div>
+  <nav>
+    <a href="/">Dashboard</a>
+    <a href="/pair">Pair PC</a>
+    <a href="/restore">Side-by-Side Restore</a>
+  </nav>
+</header>
+<main>
+  <section class="card">
+    <h1>Pair This PC With Your Cloud Server</h1>
+    <div class="notice">For security, opening this link only pre-fills the form below and never pairs automatically. Confirm the Server URL and click <strong>Connect &amp; Pair PC</strong>.</div>
+    <form id="pair-form" method="post" action="/api/pair" onsubmit="submitPair(event)">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label for="server_url">Cloud Server URL</label>
+      <input id="server_url" name="server_url" type="url" value="{{.PrefillServer}}" placeholder="https://your-store.example.com" required>
+
+      <label for="pairing_code">One-Time Pairing Code (XXXX-XXXX)</label>
+      <input id="pairing_code" name="pairing_code" type="text" value="{{.PrefillCode}}" placeholder="V7KM-4Q9P" required>
+
+      <label for="agent_name">PC Display Name (Optional)</label>
+      <input id="agent_name" name="agent_name" type="text" value="{{.AgentName}}">
+
+      <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0;">
+      <label for="paste_bundle">Or Paste Combined <code>server|code</code> String</label>
+      <input id="paste_bundle" name="paste_bundle" type="text" placeholder="https://your-store.example.com|V7KM-4Q9P" oninput="splitPaste(this.value)">
+
+      <div class="row">
+        <button type="submit">Connect &amp; Pair PC</button>
+        <a class="btn secondary" href="/">Back to Dashboard</a>
+      </div>
+    </form>
+    <pre id="pair-out" class="output"></pre>
+  </section>
+</main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+function splitPaste(val) {
+  const idx = val.indexOf('|');
+  if (idx > 0) {
+    document.getElementById('server_url').value = val.slice(0, idx).trim();
+    document.getElementById('pairing_code').value = val.slice(idx + 1).trim().toUpperCase();
+  }
+}
+async function submitPair(ev) {
+  ev.preventDefault();
+  const out = document.getElementById('pair-out');
+  out.style.display = 'block';
+  out.textContent = 'Pairing...';
+  const payload = {
+    server_url: document.getElementById('server_url').value,
+    pairing_code: document.getElementById('pairing_code').value,
+    agent_name: document.getElementById('agent_name').value,
+    paste_bundle: document.getElementById('paste_bundle').value
+  };
+  const resp = await fetch('/api/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload)
+  });
+  out.textContent = JSON.stringify(await resp.json(), null, 2);
+}
+</script>
+</body>
+</html>
