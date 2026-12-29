@@ -187,7 +187,7 @@ func (s *Server) guardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
 
 		if !isAllowedHost(r.Host) {
@@ -318,7 +318,7 @@ func (s *Server) handleRestorePage(w http.ResponseWriter, r *http.Request) {
 
 // handleRecoveryCard renders the printable Emergency Recovery Card HTML.
 // SECURITY RULE: Strictly read-only on GET (NEVER generates/mutates keys on GET!).
-// If no recovery key exists yet, renders a CSRF-protected form calling POST /api/recovery-key/generate.
+// If no recovery key exists yet, renders a CSRF-protected form + same-origin fetch calling POST /api/recovery-key/generate.
 func (s *Server) handleRecoveryCard(w http.ResponseWriter, r *http.Request) {
 	creds, err := s.getCredentials()
 	if err != nil && !errors.Is(err, config.ErrCredentialsNotFound) {
@@ -332,6 +332,7 @@ func (s *Server) handleRecoveryCard(w http.ResponseWriter, r *http.Request) {
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="csrf-token" content="%s">
 <title>OpenTally Bridge — Generate Backup Recovery Key</title>
 <link rel="stylesheet" href="/assets/style.css">
@@ -345,15 +346,52 @@ func (s *Server) handleRecoveryCard(w http.ResponseWriter, r *http.Request) {
   <section class="card">
     <h1>Generate Zero-Knowledge Backup Recovery Key</h1>
     <div class="notice">No backup Recovery Key is stored on this PC yet. Generating one creates a high-entropy <code>OTBK-XXXX-...</code> key stored locally via DPAPI/0600 protection (never sent to the cloud).</div>
-    <form method="post" action="/api/recovery-key/generate">
+    <form id="recovery-key-form" method="post" action="/api/recovery-key/generate" onsubmit="generateRecoveryKey(event)">
       <input type="hidden" name="csrf_token" value="%s">
       <div class="row">
-        <button type="submit">Generate Recovery Key &amp; Show Printable Card</button>
+        <button id="generate-recovery-key-btn" type="submit">Generate Recovery Key &amp; Show Printable Card</button>
         <a class="btn secondary" href="/">Back to Dashboard</a>
       </div>
     </form>
+    <pre id="recovery-key-out" class="output"></pre>
   </section>
 </main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+async function generateRecoveryKey(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('generate-recovery-key-btn');
+  const out = document.getElementById('recovery-key-out');
+  if (btn) btn.disabled = true;
+  if (out) {
+    out.style.display = 'none';
+    out.textContent = '';
+  }
+  try {
+    const resp = await fetch('/api/recovery-key/generate', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrf }
+    });
+    if (!resp.ok) {
+      let msg = 'HTTP ' + resp.status;
+      try { msg = JSON.stringify(await resp.json(), null, 2); } catch (_) {}
+      if (out) {
+        out.style.display = 'block';
+        out.textContent = msg;
+      }
+      if (btn) btn.disabled = false;
+      return;
+    }
+    window.location.reload();
+  } catch (e) {
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = String(e);
+    }
+    if (btn) btn.disabled = false;
+  }
+}
+</script>
 </body>
 </html>`, s.csrfToken, s.csrfToken)
 		return

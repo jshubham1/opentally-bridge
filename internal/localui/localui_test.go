@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opentally/opentally-bridge/internal/backup"
 	"github.com/opentally/opentally-bridge/internal/cloud"
@@ -56,8 +58,9 @@ func TestHostOriginDNSRebindingAndCSRFProtection(t *testing.T) {
 		}
 	}
 
-	// 2. Cross-origin Origin header MUST return 403 even with valid Host!
+	// 2. Cross-origin (and null) Origin header MUST return 403 even with valid Host!
 	badOrigins := []string{
+		"null",
 		"https://evil.example",
 		"http://attacker.local:19450",
 		"https://127.0.0.1:19450",
@@ -458,11 +461,18 @@ func TestRecoveryCardGetNeverMutatesAndPostRequiresCSRF(t *testing.T) {
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 form page, got %d", getRec.Code)
 	}
+	if got := getRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("expected Referrer-Policy: same-origin, got %q", got)
+	}
 	if saveCount.Load() != 0 || stored.RecoveryKey != "" {
 		t.Fatalf("GET /recovery-card?generate=1 MUST NEVER generate/save a key! saves=%d", saveCount.Load())
 	}
-	if !strings.Contains(getRec.Body.String(), "/api/recovery-key/generate") {
-		t.Fatal("expected CSRF-protected POST form on /recovery-card when no key exists")
+	body := getRec.Body.String()
+	if !strings.Contains(body, `action="/api/recovery-key/generate"`) || !strings.Contains(body, `name="csrf_token"`) {
+		t.Fatal("expected progressive-enhancement CSRF-protected POST form on /recovery-card when no key exists")
+	}
+	if !strings.Contains(body, "fetch('/api/recovery-key/generate'") || !strings.Contains(body, "'X-CSRF-Token'") || !strings.Contains(body, "window.location.reload()") {
+		t.Fatal("expected same-origin JS fetch + reload handler on /recovery-card when no key exists")
 	}
 
 	// POST /api/recovery-key/generate without CSRF -> 403!
@@ -475,7 +485,7 @@ func TestRecoveryCardGetNeverMutatesAndPostRequiresCSRF(t *testing.T) {
 		t.Fatalf("expected 403 without CSRF, got %d saves=%d", noCSRFRec.Code, saveCount.Load())
 	}
 
-	// POST /api/recovery-key/generate WITH valid CSRF -> 200 and persists key!
+	// POST /api/recovery-key/generate WITH valid CSRF (same-origin JS fetch flow) -> 200 and persists key!
 	okPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19450/api/recovery-key/generate", nil)
 	okPost.Host = "127.0.0.1:19450"
 	okPost.Header.Set("Origin", "http://127.0.0.1:19450")
@@ -485,6 +495,176 @@ func TestRecoveryCardGetNeverMutatesAndPostRequiresCSRF(t *testing.T) {
 	if okRec.Code != http.StatusOK || saveCount.Load() != 1 || stored.RecoveryKey == "" || len(stored.RecoveryKeyFingerprint) != 16 {
 		t.Fatalf("expected key generated on CSRF POST, got code=%d saves=%d creds=%+v", okRec.Code, saveCount.Load(), stored)
 	}
+
+	// Subsequent GET /recovery-card (after window.location.reload()) renders the printable Emergency Recovery Card!
+	cardReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19450/recovery-card", nil)
+	cardReq.Host = "127.0.0.1:19450"
+	cardRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cardRec, cardReq)
+	if cardRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 printable recovery card, got %d", cardRec.Code)
+	}
+	if !strings.Contains(cardRec.Body.String(), stored.RecoveryKey) || !strings.Contains(cardRec.Body.String(), stored.RecoveryKeyFingerprint) {
+		t.Fatalf("expected printable recovery card to contain generated key and fingerprint")
+	}
+}
+
+func TestReferrerPolicySameOriginAndRecoveryCardFormFallback(t *testing.T) {
+	var stored config.Credentials
+	var saveCount atomic.Int32
+
+	srv, err := NewServer(Dependencies{
+		Port:            19450,
+		GetConfig:       func() config.AgentConfig { return config.DefaultAgentConfig() },
+		GetCredentials:  func() (config.Credentials, error) { return stored, nil },
+		SaveCredentials: func(c config.Credentials) error { saveCount.Add(1); stored = c; return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// All Local UI routes must emit Referrer-Policy: same-origin so Chromium sends real loopback Origin on native form POSTs.
+	for _, path := range []string{"/pair", "/recovery-card", "/api/config"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19450"+path, nil)
+		req.Host = "127.0.0.1:19450"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("GET %s expected Referrer-Policy: same-origin, got %q", path, got)
+		}
+	}
+
+	// Progressive-enhancement HTML <form method="post"> fallback with same-origin Origin + form csrf_token redirects 303 to /recovery-card.
+	form := url.Values{}
+	form.Set("csrf_token", srv.CSRFToken())
+	formReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19450/api/recovery-key/generate", strings.NewReader(form.Encode()))
+	formReq.Host = "127.0.0.1:19450"
+	formReq.Header.Set("Origin", "http://127.0.0.1:19450")
+	formReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formRec := httptest.NewRecorder()
+	h.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusSeeOther || formRec.Header().Get("Location") != "/recovery-card" {
+		t.Fatalf("expected 303 redirect to /recovery-card on form POST, got %d location=%q body=%s", formRec.Code, formRec.Header().Get("Location"), formRec.Body.String())
+	}
+	if saveCount.Load() != 1 || stored.RecoveryKey == "" {
+		t.Fatalf("expected recovery key saved via form fallback, saves=%d key=%q", saveCount.Load(), stored.RecoveryKey)
+	}
+}
+
+func TestCheckCloudHTTPSProbesUpAndFallsBackToRoot(t *testing.T) {
+	if cloudProbeTimeout != 8*time.Second {
+		t.Fatalf("expected cloudProbeTimeout to be 8s, got %v", cloudProbeTimeout)
+	}
+
+	t.Run("probes /up first and skips / when /up returns 200", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+
+		cloudSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path == "/up" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer cloudSrv.Close()
+
+		srv, err := NewServer(Dependencies{
+			Port:            19450,
+			GetConfig:       func() config.AgentConfig { return config.DefaultAgentConfig() },
+			CloudPingClient: cloudSrv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		check := srv.checkCloudHTTPS(context.Background(), cloudSrv.URL+"/", true)
+		if check.Status != "ok" || !strings.Contains(check.Detail, "HTTP 200") {
+			t.Fatalf("expected ok HTTP 200 via /up, got %+v", check)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(paths) != 1 || paths[0] != "HEAD /up" {
+			t.Fatalf("expected single HEAD /up probe, got %v", paths)
+		}
+	})
+
+	t.Run("falls back to / when /up returns 404", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+
+		cloudSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path == "/up" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer cloudSrv.Close()
+
+		srv, err := NewServer(Dependencies{
+			Port:            19450,
+			GetConfig:       func() config.AgentConfig { return config.DefaultAgentConfig() },
+			CloudPingClient: cloudSrv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		check := srv.checkCloudHTTPS(context.Background(), cloudSrv.URL, true)
+		if check.Status != "ok" || !strings.Contains(check.Detail, "HTTP 200") {
+			t.Fatalf("expected ok HTTP 200 via fallback /, got %+v", check)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(paths) != 2 || paths[0] != "HEAD /up" || paths[1] != "HEAD /" {
+			t.Fatalf("expected [HEAD /up, HEAD /], got %v", paths)
+		}
+	})
+
+	t.Run("falls back to / when /up returns non-2xx status", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+
+		cloudSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path == "/up" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer cloudSrv.Close()
+
+		srv, err := NewServer(Dependencies{
+			Port:            19450,
+			GetConfig:       func() config.AgentConfig { return config.DefaultAgentConfig() },
+			CloudPingClient: cloudSrv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		check := srv.checkCloudHTTPS(context.Background(), cloudSrv.URL, true)
+		if check.Status != "ok" || !strings.Contains(check.Detail, "HTTP 200") {
+			t.Fatalf("expected ok HTTP 200 via fallback / after 405, got %+v", check)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(paths) != 2 || paths[0] != "HEAD /up" || paths[1] != "HEAD /" {
+			t.Fatalf("expected [HEAD /up, HEAD /], got %v", paths)
+		}
+	})
 }
 
 func jsonQuote(s string) string {

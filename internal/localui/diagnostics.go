@@ -18,7 +18,10 @@ import (
 	"github.com/opentally/opentally-bridge/internal/tally/parsers"
 )
 
-const tallyF1Guide = "In TallyPrime: press F1 (Help) -> Settings -> Connectivity -> Client/Server Configuration -> set 'TallyPrime acts as' to 'Both' or 'Server' and Port to 9000, then restart Tally."
+const (
+	tallyF1Guide      = "In TallyPrime: press F1 (Help) -> Settings -> Connectivity -> Client/Server Configuration -> set 'TallyPrime acts as' to 'Both' or 'Server' and Port to 9000, then restart Tally."
+	cloudProbeTimeout = 8 * time.Second
+)
 
 // DiagnosticCheck represents one of the 4 live self-diagnosis checks.
 type DiagnosticCheck struct {
@@ -275,38 +278,54 @@ func (s *Server) checkCloudHTTPS(ctx context.Context, serverURL string, paired b
 
 	hc := s.deps.CloudPingClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 3 * time.Second}
+		hc = &http.Client{Timeout: cloudProbeTimeout}
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, cloudProbeTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, trimmed, nil)
-	if err != nil {
+	baseURL := strings.TrimRight(trimmed, "/")
+	statusCode, probeErr := probeCloudEndpoint(reqCtx, hc, baseURL+"/up")
+	if probeErr != nil {
 		check.Status = "error"
-		check.Detail = "Failed to build cloud probe request."
+		check.Detail = fmt.Sprintf("Cloud server %s unreachable: %s", u.Host, store.RedactPII(probeErr.Error()))
 		return check
 	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		check.Status = "error"
-		check.Detail = fmt.Sprintf("Cloud server %s unreachable: %s", u.Host, store.RedactPII(err.Error()))
-		return check
+	if statusCode < 200 || statusCode >= 300 {
+		fallbackCode, fallbackErr := probeCloudEndpoint(reqCtx, hc, baseURL+"/")
+		if fallbackErr != nil {
+			check.Status = "error"
+			check.Detail = fmt.Sprintf("Cloud server %s unreachable: %s", u.Host, store.RedactPII(fallbackErr.Error()))
+			return check
+		}
+		statusCode = fallbackCode
 	}
-	_ = resp.Body.Close()
 
 	if !paired {
 		check.Status = "warn"
-		check.Detail = fmt.Sprintf("Cloud server %s reachable (HTTP %d), waiting for device pairing.", u.Host, resp.StatusCode)
+		check.Detail = fmt.Sprintf("Cloud server %s reachable (HTTP %d), waiting for device pairing.", u.Host, statusCode)
 		return check
 	}
 	if u.Scheme != "https" {
 		check.Status = "warn"
-		check.Detail = fmt.Sprintf("Paired to %s (HTTP %d). Use HTTPS in production for TLS encryption.", u.Host, resp.StatusCode)
+		check.Detail = fmt.Sprintf("Paired to %s (HTTP %d). Use HTTPS in production for TLS encryption.", u.Host, statusCode)
 		return check
 	}
 	check.Status = "ok"
-	check.Detail = fmt.Sprintf("Paired and HTTPS reachable at %s (HTTP %d).", u.Host, resp.StatusCode)
+	check.Detail = fmt.Sprintf("Paired and HTTPS reachable at %s (HTTP %d).", u.Host, statusCode)
 	return check
+}
+
+func probeCloudEndpoint(ctx context.Context, hc *http.Client, targetURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 func (s *Server) scanAlternateTallyPorts(ctx context.Context, host string, configuredPort int) []int {
