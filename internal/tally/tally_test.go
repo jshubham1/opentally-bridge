@@ -317,3 +317,133 @@ func TestClientDisablesKeepAlivesOnLoopbackTransport(t *testing.T) {
 		t.Fatalf("expected tally.Client default transport to set DisableKeepAlives=true (Connection: close)")
 	}
 }
+
+func TestPingHalfOpenRecoveryUsesDirectGETWithZeroTDLPosts(t *testing.T) {
+	ctx := context.Background()
+	mock := mocktally.New()
+	defer mock.Close()
+
+	var fakeNowMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		fakeNowMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		fakeNowMu.Unlock()
+	}
+
+	gate := tally.NewTallyGate(tally.GateConfig{
+		MinSpacing:       0,
+		FailureThreshold: 3,
+		Cooldown:         10 * time.Second,
+		Now: func() time.Time {
+			fakeNowMu.Lock()
+			defer fakeNowMu.Unlock()
+			return fakeNow
+		},
+	})
+	cfg := tally.DefaultClientConfig()
+	cfg.Host = mock.Host
+	cfg.Port = mock.Port
+	cfg.Gate = gate
+	cfg.ProbeBaseBackoff = 1 * time.Millisecond
+	cfg.ProbeMaxBackoff = 5 * time.Millisecond
+	client := tally.NewClient(cfg)
+
+	// 1. Fail 3 Ping probes to open the circuit breaker.
+	mock.InjectBusyFailures = 10
+	for i := 0; i < 3; i++ {
+		if _, err := client.Ping(ctx); err == nil {
+			t.Fatalf("expected Ping #%d to fail while Tally is offline", i+1)
+		}
+	}
+	if st, failures := client.Gate().CircuitState(); st != tally.CircuitOpen || failures != 3 {
+		t.Fatalf("expected CircuitOpen (failures=3) after failed Pings, got %s (%d)", st, failures)
+	}
+
+	// During cooldown, Ping returns ErrCircuitOpen immediately with zero HTTP calls.
+	mock.ClearRequests()
+	if _, err := client.Ping(ctx); !errors.Is(err, tally.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen during cooldown, got %v", err)
+	}
+	if got := len(mock.Requests()); got != 0 {
+		t.Fatalf("expected 0 HTTP requests during cooldown, got %d", got)
+	}
+
+	// 2. If Tally is still offline after cooldown, half-open Ping re-opens circuit with 0 POSTs.
+	advance(11 * time.Second)
+	mock.ClearRequests()
+	mock.InjectBusyFailures = 1
+	if _, err := client.Ping(ctx); !errors.Is(err, tally.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen when half-open Ping fails, got %v", err)
+	}
+	for _, r := range mock.Requests() {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected only GET during failed half-open Ping, got %s (%s)", r.Method, r.Decoded)
+		}
+	}
+	if st, _ := client.Gate().CircuitState(); st != tally.CircuitOpen {
+		t.Fatalf("expected CircuitOpen after failed half-open Ping, got %s", st)
+	}
+
+	// 3. Bring Tally online, advance past cooldown, and run Ping():
+	//    must succeed with strictly 1 GET / and 0 POST XML requests (no $$CurrentSimpleCompany)
+	//    and close the circuit breaker.
+	mock.InjectBusyFailures = 0
+	mock.ClearRequests()
+	advance(11 * time.Second)
+	if st, _ := client.Gate().CircuitState(); st != tally.CircuitHalfOpen {
+		t.Fatalf("expected CircuitHalfOpen after cooldown, got %s", st)
+	}
+
+	body, err := client.Ping(ctx)
+	if err != nil {
+		t.Fatalf("expected half-open Ping recovery to succeed, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(body), "tally") {
+		t.Fatalf("expected Tally banner from Ping, got %q", body)
+	}
+
+	reqs := mock.Requests()
+	var getCount, postCount int
+	for _, r := range reqs {
+		switch r.Method {
+		case http.MethodGet:
+			getCount++
+		case http.MethodPost:
+			postCount++
+		}
+	}
+	if getCount != 1 || postCount != 0 {
+		t.Fatalf("expected strictly 1 GET and 0 POST XML requests during half-open Ping recovery, got GET=%d POST=%d", getCount, postCount)
+	}
+	if st, failures := client.Gate().CircuitState(); st != tally.CircuitClosed || failures != 0 {
+		t.Fatalf("expected CircuitClosed (failures=0) after Ping recovery, got %s (%d)", st, failures)
+	}
+
+	// 4. Verify normal SendXML still runs $$CurrentSimpleCompany as its half-open probe.
+	mock.InjectBusyFailures = 10
+	for i := 0; i < 3; i++ {
+		_, _ = client.Ping(ctx)
+	}
+	if st, _ := client.Gate().CircuitState(); st != tally.CircuitOpen {
+		t.Fatalf("expected CircuitOpen before SendXML recovery test, got %s", st)
+	}
+	mock.InjectBusyFailures = 0
+	mock.ClearRequests()
+	advance(11 * time.Second)
+
+	if _, err := client.SendXML(ctx, tally.PriorityLightRead, tally.RetrySingleAttempt, 0,
+		"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>OpenTallyCompanyDiscovery</ID></HEADER></ENVELOPE>"); err != nil {
+		t.Fatalf("expected SendXML half-open recovery to succeed, got %v", err)
+	}
+	sendReqs := mock.Requests()
+	if len(sendReqs) != 2 {
+		t.Fatalf("expected 2 POST requests (half-open $$CurrentSimpleCompany + CompanyDiscovery), got %d", len(sendReqs))
+	}
+	if !strings.Contains(sendReqs[0].Decoded, "OpenTallySimpleCompanyProbe") {
+		t.Fatalf("expected first SendXML recovery request to be OpenTallySimpleCompanyProbe, got %s", sendReqs[0].Decoded)
+	}
+	if st, failures := client.Gate().CircuitState(); st != tally.CircuitClosed || failures != 0 {
+		t.Fatalf("expected CircuitClosed (failures=0) after SendXML recovery, got %s (%d)", st, failures)
+	}
+}

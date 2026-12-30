@@ -32,7 +32,7 @@ func TestAgentConfigDefaultsAndSaveLoad(t *testing.T) {
 	if loaded.TallyHost != DefaultTallyHost || loaded.TallyPort != DefaultTallyPort {
 		t.Fatalf("unexpected tally host/port: %s:%d", loaded.TallyHost, loaded.TallyPort)
 	}
-	if loaded.AgentID != 42 || AgentVersion != "1.0.3" {
+	if loaded.AgentID != 42 || AgentVersion != "1.0.4" {
 		t.Fatalf("unexpected agent_id=%d version=%s", loaded.AgentID, AgentVersion)
 	}
 	if loaded.PollIntervalSeconds != 60 {

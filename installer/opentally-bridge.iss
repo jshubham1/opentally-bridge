@@ -8,7 +8,7 @@
 ;   iscc /DAppVersion=1.0.0 /DSIGNTOOL="ot_sign" /S"ot_sign=signtool.exe sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 $f" opentally-bridge.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.3"
+  #define AppVersion "1.0.4"
 #endif
 
 #ifndef SourceBin

@@ -4,6 +4,13 @@ All notable changes to **OpenTally Bridge** (`opentally-bridge`) are documented 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-31
+
+### Fixed
+
+- **Zero Pre-Grace TDL Call on Boot (`internal/tally/client.go`, `internal/tally/gate.go`):** Routed `Client.Ping()` through `TallyGate.DoDirectProbe()` so half-open circuit recovery after an offline Tally period uses a lightweight HTTP `GET /` check directly instead of firing `$$CurrentSimpleCompany` TDL XML before `BootGraceSeconds` elapses, while retaining `$$CurrentSimpleCompany` as the half-open recovery probe for normal `SendXML` calls.
+- **XML-Escaped AlterID Filter Parsing in Mock Tally (`internal/tally/mocktally/mocktally.go`):** Unescaped XML entities (`&gt;`, `&lt;`) in `parseAlterBounds()` before parsing `$AlterId > ` / `$AlterId <= ` so incremental delta queries built by `envelopes.VouchersBounded` and master envelopes filter strictly by `AlterID`.
+
 ## [1.0.3] - 2026-12-30
 
 ### Added

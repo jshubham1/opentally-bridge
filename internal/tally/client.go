@@ -178,9 +178,12 @@ func (c *Client) Port() int {
 
 // Ping executes GET http://127.0.0.1:<port>/ and verifies "Tally" in the response body
 // to catch non-Tally port-9000 collisions (PHP-FPM, ClickHouse, SonarQube, etc.).
+// When TallyGate's circuit breaker is open and cooldown has elapsed, Ping acts directly
+// as the lightweight HTTP GET half-open recovery probe (bypassing $$CurrentSimpleCompany)
+// so zero TDL XML calls hit Tally before BootGraceSeconds elapses.
 func (c *Client) Ping(ctx context.Context) (string, error) {
 	var bodyStr string
-	err := c.doWithRetry(ctx, PriorityLightRead, RetryProbe, func(attemptCtx context.Context) error {
+	err := c.doWithRetry(ctx, PriorityLightRead, RetryProbe, true, func(attemptCtx context.Context) error {
 		reqCtx, cancel := context.WithTimeout(attemptCtx, c.pingTimeout)
 		defer cancel()
 
@@ -267,7 +270,7 @@ func (c *Client) SendXML(ctx context.Context, priority Priority, policy RetryPol
 	}
 
 	var result []byte
-	err := c.doWithRetry(ctx, priority, policy, func(attemptCtx context.Context) error {
+	err := c.doWithRetry(ctx, priority, policy, false, func(attemptCtx context.Context) error {
 		b, err := c.sendOnceDirect(attemptCtx, timeout, payloadXML)
 		if err != nil {
 			return err
@@ -312,7 +315,7 @@ func (c *Client) sendOnceDirect(ctx context.Context, timeout time.Duration, payl
 	return decoded, nil
 }
 
-func (c *Client) doWithRetry(ctx context.Context, priority Priority, policy RetryPolicy, fn func(ctx context.Context) error) error {
+func (c *Client) doWithRetry(ctx context.Context, priority Priority, policy RetryPolicy, directProbe bool, fn func(ctx context.Context) error) error {
 	maxAttempts := 1
 	if policy == RetryProbe {
 		maxAttempts = 3
@@ -331,7 +334,12 @@ func (c *Client) doWithRetry(ctx context.Context, priority Priority, policy Retr
 			}
 		}
 
-		err := c.gate.Do(ctx, priority, fn)
+		var err error
+		if directProbe {
+			err = c.gate.DoDirectProbe(ctx, priority, fn)
+		} else {
+			err = c.gate.Do(ctx, priority, fn)
+		}
 		if err == nil {
 			return nil
 		}

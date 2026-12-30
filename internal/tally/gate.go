@@ -132,8 +132,21 @@ func (g *TallyGate) CircuitState() (CircuitState, int) {
 }
 
 // Do executes op exclusively under TallyGate's single-flight bulkhead, priority queue,
-// pacing window, and circuit breaker.
+// pacing window, and circuit breaker. When the circuit is open and cooldown has elapsed,
+// the configured HalfOpenProbe ($$CurrentSimpleCompany) runs before op.
 func (g *TallyGate) Do(ctx context.Context, priority Priority, op func(ctx context.Context) error) error {
+	return g.do(ctx, priority, false, op)
+}
+
+// DoDirectProbe executes op under TallyGate's single-flight bulkhead, priority queue,
+// pacing window, and circuit breaker, using op itself as the half-open recovery probe
+// when cooldown has elapsed (bypassing HalfOpenProbe). Used by Client.Ping so offline->online
+// recovery fires zero TDL XML calls before BootGraceSeconds elapses.
+func (g *TallyGate) DoDirectProbe(ctx context.Context, priority Priority, op func(ctx context.Context) error) error {
+	return g.do(ctx, priority, true, op)
+}
+
+func (g *TallyGate) do(ctx context.Context, priority Priority, selfProbe bool, op func(ctx context.Context) error) error {
 	if priority < PriorityWrite || priority > PriorityHeavyRead {
 		priority = PriorityHeavyRead
 	}
@@ -147,10 +160,57 @@ func (g *TallyGate) Do(ctx context.Context, priority Priority, op func(ctx conte
 		return err
 	}
 
+	if selfProbe {
+		return g.runSelfProbe(ctx, op)
+	}
+
 	// Enforce circuit breaker and half-open recovery probe.
 	if err := g.checkCircuitAndProbe(ctx); err != nil {
 		return err
 	}
+
+	err := op(ctx)
+	g.recordOutcome(err)
+	return err
+}
+
+func (g *TallyGate) runSelfProbe(ctx context.Context, op func(ctx context.Context) error) error {
+	g.mu.Lock()
+	state := g.state
+	openedAt := g.openedAt
+	cooldown := g.cooldown
+	now := g.nowFn()
+
+	if state == CircuitOpen {
+		if now.Sub(openedAt) < cooldown {
+			g.mu.Unlock()
+			return ErrCircuitOpen
+		}
+		g.state = CircuitHalfOpen
+		g.probing = true
+		g.mu.Unlock()
+
+		err := op(ctx)
+		if err != nil {
+			g.mu.Lock()
+			g.state = CircuitOpen
+			g.openedAt = g.nowFn()
+			g.probing = false
+			g.mu.Unlock()
+			if IsTransportError(err) {
+				return ErrCircuitOpen
+			}
+			return err
+		}
+
+		g.mu.Lock()
+		g.state = CircuitClosed
+		g.failures = 0
+		g.probing = false
+		g.mu.Unlock()
+		return nil
+	}
+	g.mu.Unlock()
 
 	err := op(ctx)
 	g.recordOutcome(err)
@@ -275,13 +335,17 @@ func (g *TallyGate) checkCircuitAndProbe(ctx context.Context) error {
 				g.mu.Unlock()
 				return ErrCircuitOpen
 			}
-			// Respect pacing between recovery probe and the actual operation.
+			// Recovery probe succeeded: close circuit and respect pacing before the actual operation.
 			g.mu.Lock()
+			g.state = CircuitClosed
+			g.failures = 0
+			g.probing = false
 			g.lastFinished = g.nowFn()
 			g.mu.Unlock()
 			if err := g.waitForSpacing(ctx); err != nil {
 				return err
 			}
+			return nil
 		}
 
 		g.mu.Lock()

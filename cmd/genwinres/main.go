@@ -51,7 +51,7 @@ type Metadata struct {
 // DefaultMetadata returns the canonical vendor-neutral MIT OpenTally Bridge metadata.
 func DefaultMetadata(version string) Metadata {
 	if strings.TrimSpace(version) == "" {
-		version = "1.0.3"
+		version = "1.0.4"
 	}
 	return Metadata{
 		Version:          strings.TrimSpace(version),
@@ -66,7 +66,7 @@ func DefaultMetadata(version string) Metadata {
 }
 
 func main() {
-	version := flag.String("version", "1.0.3", "Semantic version (e.g. 1.0.3)")
+	version := flag.String("version", "1.0.4", "Semantic version (e.g. 1.0.4)")
 	outPath := flag.String("out", filepath.Join("cmd", "opentally-bridge", "rsrc_windows_amd64.syso"), "Output COFF .syso path")
 	verifyPath := flag.String("verify", "", "Verify embedded PE resources of a compiled Windows .exe")
 	forbidCSV := flag.String("forbid", "", "Optional comma-separated forbidden substrings (ASCII & UTF-16LE) to reject during -verify")

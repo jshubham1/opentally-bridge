@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1609,12 +1610,15 @@ func (s *Server) writeEncoded(w http.ResponseWriter, enc WireEncoding, body stri
 }
 
 func parseAlterBounds(reqXML string) (minA, maxA int64) {
+	// Envelopes emit XML-escaped "$AlterId &gt; N" and "$AlterId &lt;= M"; unescape first
+	// so both real escaped envelopes and raw TDL expressions parse accurately.
+	unescaped := html.UnescapeString(reqXML)
 	// Parse "($AlterId > 10) AND ($AlterId <= 200)" or "$AlterId > 10"
-	if idx := strings.Index(reqXML, "$AlterId > "); idx >= 0 {
-		minA = extractIntAfter(reqXML[idx+len("$AlterId > "):])
+	if idx := strings.Index(unescaped, "$AlterId > "); idx >= 0 {
+		minA = extractIntAfter(unescaped[idx+len("$AlterId > "):])
 	}
-	if idx := strings.Index(reqXML, "$AlterId <= "); idx >= 0 {
-		maxA = extractIntAfter(reqXML[idx+len("$AlterId <= "):])
+	if idx := strings.Index(unescaped, "$AlterId <= "); idx >= 0 {
+		maxA = extractIntAfter(unescaped[idx+len("$AlterId <= "):])
 	}
 	return minA, maxA
 }

@@ -24,7 +24,7 @@ const (
 
 // AgentVersion is the semantic version reported by CLI, heartbeat, and Local UI.
 // Release builds may override it via -ldflags "-X github.com/opentally/opentally-bridge/internal/config.AgentVersion=x.y.z".
-var AgentVersion = "1.0.3"
+var AgentVersion = "1.0.4"
 
 // TallyInstanceConfig configures one local TallyPrime / Tally.ERP 9 XML gateway instance.
 type TallyInstanceConfig struct {
