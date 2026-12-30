@@ -14,32 +14,44 @@ const (
 	DefaultTallyHost             = "127.0.0.1"
 	DefaultTallyPort             = 9000
 	DefaultLocalUIPort           = 19450
-	DefaultPollIntervalSeconds   = 20
-	DefaultMinRequestSpacingMs   = 500
-	DefaultGentleBackfillPauseMs = 300
-	DefaultMaxChunkRows          = 500
+	DefaultPollIntervalSeconds   = 60
+	DefaultMinRequestSpacingMs   = 800
+	DefaultGentleBackfillPauseMs = 1500
+	DefaultMaxChunkRows          = 200
+	DefaultBootGraceSeconds      = 15
 	DefaultMaxBackupBytes        = int64(4) << 30 // 4 GiB
 )
 
 // AgentVersion is the semantic version reported by CLI, heartbeat, and Local UI.
 // Release builds may override it via -ldflags "-X github.com/opentally/opentally-bridge/internal/config.AgentVersion=x.y.z".
-var AgentVersion = "1.0.2"
+var AgentVersion = "1.0.3"
+
+// TallyInstanceConfig configures one local TallyPrime / Tally.ERP 9 XML gateway instance.
+type TallyInstanceConfig struct {
+	Label   string `json:"label"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	Enabled bool   `json:"enabled"`
+}
 
 // AgentConfig stores non-secret runtime settings for opentally-bridge.
 type AgentConfig struct {
-	ServerURL              string            `json:"server_url"`
-	AgentID                int64             `json:"agent_id,omitempty"`
-	AgentName              string            `json:"agent_name"`
-	TallyHost              string            `json:"tally_host"`
-	TallyPort              int               `json:"tally_port"`
-	LocalUIPort            int               `json:"local_ui_port"`
-	PollIntervalSeconds    int               `json:"poll_interval_seconds"`
-	MinRequestSpacingMs    int               `json:"min_request_spacing_ms"`
-	GentleBackfillPauseMs  int               `json:"gentle_backfill_pause_ms"`
-	MaxChunkRows           int               `json:"max_chunk_rows"`
-	MaxBackupBytes         int64             `json:"max_backup_bytes"`
-	DataDir                string            `json:"data_dir,omitempty"`
-	CompanyFolderOverrides map[string]string `json:"company_folder_overrides,omitempty"`
+	ServerURL              string                `json:"server_url"`
+	AgentID                int64                 `json:"agent_id,omitempty"`
+	AgentName              string                `json:"agent_name"`
+	TallyHost              string                `json:"tally_host"`
+	TallyPort              int                   `json:"tally_port"`
+	TallyInstances         []TallyInstanceConfig `json:"tally_instances,omitempty"`
+	ExcludedCompanies      []string              `json:"excluded_companies,omitempty"`
+	LocalUIPort            int                   `json:"local_ui_port"`
+	PollIntervalSeconds    int                   `json:"poll_interval_seconds"`
+	MinRequestSpacingMs    int                   `json:"min_request_spacing_ms"`
+	GentleBackfillPauseMs  int                   `json:"gentle_backfill_pause_ms"`
+	MaxChunkRows           int                   `json:"max_chunk_rows"`
+	BootGraceSeconds       int                   `json:"boot_grace_seconds"`
+	MaxBackupBytes         int64                 `json:"max_backup_bytes"`
+	DataDir                string                `json:"data_dir,omitempty"`
+	CompanyFolderOverrides map[string]string     `json:"company_folder_overrides,omitempty"`
 }
 
 // DefaultAgentConfig returns production-safe defaults with zero vendor hardcoding.
@@ -57,9 +69,77 @@ func DefaultAgentConfig() AgentConfig {
 		MinRequestSpacingMs:    DefaultMinRequestSpacingMs,
 		GentleBackfillPauseMs:  DefaultGentleBackfillPauseMs,
 		MaxChunkRows:           DefaultMaxChunkRows,
+		BootGraceSeconds:       DefaultBootGraceSeconds,
 		MaxBackupBytes:         DefaultMaxBackupBytes,
 		CompanyFolderOverrides: make(map[string]string),
 	}
+}
+
+// EffectiveTallyInstances returns enabled entries from TallyInstances when configured,
+// falling back cleanly to a single Primary Tally instance built from TallyHost/TallyPort.
+func (c AgentConfig) EffectiveTallyInstances() []TallyInstanceConfig {
+	if len(c.TallyInstances) > 0 {
+		out := make([]TallyInstanceConfig, 0, len(c.TallyInstances))
+		for _, inst := range c.TallyInstances {
+			if !inst.Enabled {
+				continue
+			}
+			host := strings.TrimSpace(inst.Host)
+			if host == "" {
+				host = DefaultTallyHost
+			}
+			label := strings.TrimSpace(inst.Label)
+			if label == "" {
+				label = fmt.Sprintf("Tally (Port %d)", inst.Port)
+			}
+			out = append(out, TallyInstanceConfig{
+				Label:   label,
+				Host:    host,
+				Port:    inst.Port,
+				Enabled: true,
+			})
+		}
+		return out
+	}
+
+	host := strings.TrimSpace(c.TallyHost)
+	if host == "" {
+		host = DefaultTallyHost
+	}
+	port := c.TallyPort
+	if port <= 0 {
+		port = DefaultTallyPort
+	}
+	return []TallyInstanceConfig{
+		{
+			Label:   "Primary Tally",
+			Host:    host,
+			Port:    port,
+			Enabled: true,
+		},
+	}
+}
+
+// IsCompanyExcluded reports whether a company's identity_hash or company_guid is locally paused/excluded.
+func (c AgentConfig) IsCompanyExcluded(identityHash, companyGUID string) bool {
+	if len(c.ExcludedCompanies) == 0 {
+		return false
+	}
+	h := strings.TrimSpace(identityHash)
+	g := strings.TrimSpace(companyGUID)
+	for _, entry := range c.ExcludedCompanies {
+		e := strings.TrimSpace(entry)
+		if e == "" {
+			continue
+		}
+		if h != "" && strings.EqualFold(e, h) {
+			return true
+		}
+		if g != "" && strings.EqualFold(e, g) {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate checks configuration bounds and normalizes fields.
@@ -92,8 +172,52 @@ func (c *AgentConfig) Validate() error {
 	if c.MaxChunkRows <= 0 || c.MaxChunkRows > 500 {
 		return fmt.Errorf("config: max_chunk_rows must be in [1, 500], got %d", c.MaxChunkRows)
 	}
+	if c.BootGraceSeconds < 0 {
+		return fmt.Errorf("config: boot_grace_seconds must be >= 0, got %d", c.BootGraceSeconds)
+	}
 	if c.MaxBackupBytes <= 0 {
 		return fmt.Errorf("config: max_backup_bytes must be > 0, got %d", c.MaxBackupBytes)
+	}
+	if len(c.TallyInstances) > 0 {
+		seen := make(map[string]struct{}, len(c.TallyInstances))
+		for i := range c.TallyInstances {
+			inst := &c.TallyInstances[i]
+			inst.Host = strings.TrimSpace(inst.Host)
+			if inst.Host == "" {
+				inst.Host = DefaultTallyHost
+			}
+			inst.Label = strings.TrimSpace(inst.Label)
+			if inst.Label == "" {
+				inst.Label = fmt.Sprintf("Tally (Port %d)", inst.Port)
+			}
+			if inst.Port <= 0 || inst.Port > 65535 {
+				return fmt.Errorf("config: invalid tally_instances[%d].port %d", i, inst.Port)
+			}
+			if inst.Enabled {
+				key := fmt.Sprintf("%s:%d", strings.ToLower(inst.Host), inst.Port)
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("config: duplicate enabled tally instance %s", key)
+				}
+				seen[key] = struct{}{}
+			}
+		}
+	}
+	if len(c.ExcludedCompanies) > 0 {
+		seenEx := make(map[string]struct{}, len(c.ExcludedCompanies))
+		cleaned := make([]string, 0, len(c.ExcludedCompanies))
+		for _, entry := range c.ExcludedCompanies {
+			e := strings.TrimSpace(entry)
+			if e == "" {
+				continue
+			}
+			low := strings.ToLower(e)
+			if _, dup := seenEx[low]; dup {
+				continue
+			}
+			seenEx[low] = struct{}{}
+			cleaned = append(cleaned, e)
+		}
+		c.ExcludedCompanies = cleaned
 	}
 	if c.CompanyFolderOverrides == nil {
 		c.CompanyFolderOverrides = make(map[string]string)

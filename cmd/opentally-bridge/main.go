@@ -29,7 +29,16 @@ import (
 	"github.com/opentally/opentally-bridge/internal/tray"
 )
 
-const serviceName = "OpenTallyBridge"
+const (
+	serviceName               = "OpenTallyBridge"
+	defaultBackupRetryCooldown = 5 * time.Minute
+	startupEnvCacheTTL        = 15 * time.Minute
+)
+
+var (
+	acquireSingletonFunc = tray.AcquireSingleInstance
+	openBrowserFunc      = tray.OpenBrowser
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -71,6 +80,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	isSvc, _ := tray.IsWindowsService()
+	isServiceMode := *runService || isSvc
+
+	// Enforce Windows single-instance mutex in interactive daemon/tray mode so duplicate
+	// opentally-bridge.exe launches cannot double-poll Tally.
+	if !*runCLI && !*runOnce && !isServiceMode {
+		lock, lockErr := acquireSingletonFunc(tray.SingletonMutexName)
+		if errors.Is(lockErr, tray.ErrAlreadyRunning) {
+			port := resolveLocalUIPort(*cfgPathFlag, *dataDirFlag)
+			_ = openBrowserFunc(fmt.Sprintf("http://127.0.0.1:%d", port))
+			return 0
+		}
+		if lock != nil {
+			defer func() { _ = lock.Release() }()
+		}
+	} else if isServiceMode {
+		if svcLock, svcErr := acquireSingletonFunc(tray.ServiceSingletonMutexName); svcErr == nil && svcLock != nil {
+			defer func() { _ = svcLock.Release() }()
+		}
+	}
+
 	app, err := openBridgeApp(ctx, *cfgPathFlag, *dataDirFlag, *runService)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -90,18 +120,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if *runService {
-		if err := tray.RunAsService(serviceName, func(svcCtx context.Context) error {
-			return app.RunDaemon(svcCtx, false)
-		}, app.Wake); err != nil {
-			_, _ = fmt.Fprintf(stderr, "service error: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
-	// Auto-detect Windows Service Control Manager launch even if --service flag was omitted.
-	if isSvc, _ := tray.IsWindowsService(); isSvc {
+	if isServiceMode {
 		if err := tray.RunAsService(serviceName, func(svcCtx context.Context) error {
 			return app.RunDaemon(svcCtx, false)
 		}, app.Wake); err != nil {
@@ -116,6 +135,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func resolveLocalUIPort(cfgPath, dataDir string) int {
+	resolvedDataDir := strings.TrimSpace(dataDir)
+	if resolvedDataDir == "" {
+		resolvedDataDir = defaultAppDataDir()
+	}
+	resolvedCfgPath := strings.TrimSpace(cfgPath)
+	if resolvedCfgPath == "" {
+		resolvedCfgPath = filepath.Join(resolvedDataDir, "config.json")
+	}
+	cfg, err := config.LoadConfig(resolvedCfgPath)
+	if err == nil && cfg.LocalUIPort > 0 {
+		return cfg.LocalUIPort
+	}
+	return config.DefaultLocalUIPort
 }
 
 func runPairCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -229,9 +264,15 @@ type OnceCycleSummary struct {
 	BackupResults            []*backup.RunResult       `json:"backup_results,omitempty"`
 	TallyVersion             string                    `json:"tally_version,omitempty"`
 	TallyEdition             string                    `json:"tally_edition,omitempty"`
+	BootGraceWait            time.Duration             `json:"-"`
 }
 
-const defaultBackupRetryCooldown = 5 * time.Minute
+type portState struct {
+	wasOnline         bool
+	firstSeenOnlineAt time.Time
+	cachedEnv         *tally.Environment
+	envCachedAt       time.Time
+}
 
 type bridgeApp struct {
 	mu                  sync.RWMutex
@@ -246,6 +287,22 @@ type bridgeApp struct {
 	backupMu            sync.Mutex
 	backupFailedAt      map[string]time.Time
 	backupRetryCooldown time.Duration
+
+	tallyMu      sync.Mutex
+	tallyClients map[string]*tally.Client
+	tallySpacing int
+
+	portMu     sync.Mutex
+	portStates map[string]*portState
+
+	pauseMu     sync.RWMutex
+	pausedUntil time.Time
+
+	trayMu   sync.Mutex
+	trayCtrl tray.Controller
+
+	sessionReg *syncer.SessionRegistry
+	nowFn      func() time.Time
 }
 
 func openBridgeApp(ctx context.Context, cfgPath, dataDir string, allowVSS bool) (*bridgeApp, error) {
@@ -292,23 +349,32 @@ func openBridgeApp(ctx context.Context, cfgPath, dataDir string, allowVSS bool) 
 		wakeCh:              make(chan struct{}, 1),
 		backupFailedAt:      make(map[string]time.Time),
 		backupRetryCooldown: defaultBackupRetryCooldown,
+		tallyClients:        make(map[string]*tally.Client),
+		tallySpacing:        cfg.MinRequestSpacingMs,
+		portStates:          make(map[string]*portState),
+		sessionReg:          syncer.NewSessionRegistry(),
+		nowFn:               time.Now,
 	}
 
 	uiSrv, err := localui.NewServer(localui.Dependencies{
-		Port:             cfg.LocalUIPort,
-		Store:            st,
-		GetConfig:        app.Config,
-		SaveConfig:       app.SaveConfig,
-		GetCredentials:   app.credStore.Load,
-		SaveCredentials:  app.credStore.Save,
-		TallyClient:      app.newTallyClient,
-		CloudClient:      func() *cloud.Client { cc, _ := app.newCloudClient(); return cc },
-		PairAction:       app.Pair,
-		TriggerSync:      func(c context.Context) (any, error) { return app.RunOnceCycle(c, false, false) },
-		TriggerReconcile: app.RunReconcileAll,
+		Port:               cfg.LocalUIPort,
+		Store:              st,
+		GetConfig:          app.Config,
+		SaveConfig:         app.SaveConfig,
+		GetCredentials:     app.credStore.Load,
+		SaveCredentials:    app.credStore.Save,
+		TallyClient:        app.primaryTallyClient,
+		TallyClientForPort: app.getTallyClient,
+		CloudClient:        func() *cloud.Client { cc, _ := app.newCloudClient(); return cc },
+		PairAction:         app.Pair,
+		TriggerSync:        func(c context.Context) (any, error) { return app.RunOnceCycle(c, false, false) },
+		TriggerReconcile:   app.RunReconcileAll,
 		TriggerBackup: func(c context.Context, companyGUID, folderOverride, recoveryKey string) (*backup.RunResult, error) {
 			return app.RunBackup(c, companyGUID, folderOverride, recoveryKey, "", false)
 		},
+		PauseSync:   app.PauseFor,
+		ResumeSync:  app.ResumeSync,
+		PausedUntil: app.PausedUntil,
 	})
 	if err != nil {
 		_ = st.Close()
@@ -316,6 +382,13 @@ func openBridgeApp(ctx context.Context, cfgPath, dataDir string, allowVSS bool) 
 	}
 	app.localUISrv = uiSrv
 	return app, nil
+}
+
+func (a *bridgeApp) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
 }
 
 func (a *bridgeApp) Close() {
@@ -338,10 +411,46 @@ func (a *bridgeApp) SaveConfig(cfg config.AgentConfig) error {
 		return err
 	}
 	a.mu.Lock()
+	prev := a.cfg
 	a.cfg = cfg
 	a.mu.Unlock()
+
+	if prev.ServerURL != cfg.ServerURL && a.sessionReg != nil {
+		a.sessionReg.Reset()
+	}
+	a.reconcileTallyClients(prev, cfg)
 	a.Wake()
 	return nil
+}
+
+func (a *bridgeApp) reconcileTallyClients(prev, next config.AgentConfig) {
+	spacingChanged := prev.MinRequestSpacingMs != next.MinRequestSpacingMs
+	nextInstances := next.EffectiveTallyInstances()
+	allowed := make(map[string]struct{}, len(nextInstances))
+	for _, inst := range nextInstances {
+		allowed[instanceKey(inst.Host, inst.Port)] = struct{}{}
+	}
+
+	a.tallyMu.Lock()
+	if spacingChanged || a.tallyClients == nil {
+		a.tallyClients = make(map[string]*tally.Client)
+		a.tallySpacing = next.MinRequestSpacingMs
+	} else {
+		for k := range a.tallyClients {
+			if _, keep := allowed[k]; !keep {
+				delete(a.tallyClients, k)
+			}
+		}
+	}
+	a.tallyMu.Unlock()
+
+	a.portMu.Lock()
+	for k := range a.portStates {
+		if _, keep := allowed[k]; !keep {
+			delete(a.portStates, k)
+		}
+	}
+	a.portMu.Unlock()
 }
 
 // Wake signals the daemon polling loop immediately (e.g. on WM_POWERBROADCAST resume or UI click).
@@ -352,15 +461,271 @@ func (a *bridgeApp) Wake() {
 	}
 }
 
-func (a *bridgeApp) newTallyClient() *tally.Client {
+// PauseFor suspends daemon Tally polling for d (default 1 hour) and updates the tray tooltip immediately.
+func (a *bridgeApp) PauseFor(d time.Duration) time.Time {
+	if d <= 0 {
+		d = time.Hour
+	}
+	until := a.now().Add(d)
+	a.pauseMu.Lock()
+	a.pausedUntil = until
+	a.pauseMu.Unlock()
+
+	a.updateTrayStatus(tray.Status{
+		State:       "paused",
+		Paused:      true,
+		PausedUntil: until,
+		Tooltip:     fmt.Sprintf("OpenTally Bridge — Paused until %s", until.Local().Format("15:04")),
+		LocalUIURL:  a.localUIURL(),
+	})
+	return until
+}
+
+// ResumeSync clears any active pause window and immediately wakes the daemon poll loop.
+func (a *bridgeApp) ResumeSync() {
+	a.pauseMu.Lock()
+	a.pausedUntil = time.Time{}
+	a.pauseMu.Unlock()
+
+	a.updateTrayStatus(tray.Status{
+		State:      "online",
+		Paused:     false,
+		Tooltip:    "OpenTally Bridge — Resuming sync...",
+		LocalUIURL: a.localUIURL(),
+	})
+	a.Wake()
+}
+
+// PausedUntil returns the active pause deadline, or zero time when not paused (or expired).
+func (a *bridgeApp) PausedUntil() time.Time {
+	a.pauseMu.RLock()
+	until := a.pausedUntil
+	a.pauseMu.RUnlock()
+	if until.IsZero() || !a.now().Before(until) {
+		return time.Time{}
+	}
+	return until
+}
+
+// IsPaused reports whether background polling is currently paused.
+func (a *bridgeApp) IsPaused() bool {
+	return !a.PausedUntil().IsZero()
+}
+
+func (a *bridgeApp) setTrayController(ctrl tray.Controller) {
+	a.trayMu.Lock()
+	a.trayCtrl = ctrl
+	a.trayMu.Unlock()
+}
+
+func (a *bridgeApp) updateTrayStatus(st tray.Status) {
+	a.trayMu.Lock()
+	ctrl := a.trayCtrl
+	a.trayMu.Unlock()
+	if ctrl != nil {
+		ctrl.UpdateStatus(st)
+	}
+}
+
+func (a *bridgeApp) localUIURL() string {
+	if a.localUISrv != nil {
+		return a.localUISrv.URL()
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", a.Config().LocalUIPort)
+}
+
+func instanceKey(host string, port int) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		h = config.DefaultTallyHost
+	}
+	return fmt.Sprintf("%s:%d", h, port)
+}
+
+// getTallyClient returns the shared, persistent tally.Client (and single-flight TallyGate) for host:port.
+func (a *bridgeApp) getTallyClient(host string, port int) *tally.Client {
 	cfg := a.Config()
+	h := strings.TrimSpace(host)
+	if h == "" {
+		h = cfg.TallyHost
+		if h == "" {
+			h = config.DefaultTallyHost
+		}
+	}
+	if port <= 0 {
+		port = cfg.TallyPort
+		if port <= 0 {
+			port = config.DefaultTallyPort
+		}
+	}
+	key := instanceKey(h, port)
+	spacing := cfg.MinRequestSpacingMs
+
+	a.tallyMu.Lock()
+	defer a.tallyMu.Unlock()
+
+	if a.tallyClients == nil || a.tallySpacing != spacing {
+		a.tallyClients = make(map[string]*tally.Client)
+		a.tallySpacing = spacing
+	}
+	if tc, ok := a.tallyClients[key]; ok {
+		return tc
+	}
+
 	gateCfg := tally.DefaultGateConfig()
-	gateCfg.MinSpacing = time.Duration(cfg.MinRequestSpacingMs) * time.Millisecond
+	gateCfg.MinSpacing = time.Duration(spacing) * time.Millisecond
 	tcCfg := tally.DefaultClientConfig()
-	tcCfg.Host = cfg.TallyHost
-	tcCfg.Port = cfg.TallyPort
+	tcCfg.Host = h
+	tcCfg.Port = port
 	tcCfg.Gate = tally.NewTallyGate(gateCfg)
-	return tally.NewClient(tcCfg)
+	tc := tally.NewClient(tcCfg)
+	a.tallyClients[key] = tc
+	return tc
+}
+
+func (a *bridgeApp) primaryTallyClient() *tally.Client {
+	cfg := a.Config()
+	instances := cfg.EffectiveTallyInstances()
+	if len(instances) > 0 {
+		return a.getTallyClient(instances[0].Host, instances[0].Port)
+	}
+	return a.getTallyClient(cfg.TallyHost, cfg.TallyPort)
+}
+
+func (a *bridgeApp) tallyClientForPort(port int) *tally.Client {
+	if port <= 0 {
+		return a.primaryTallyClient()
+	}
+	cfg := a.Config()
+	for _, inst := range cfg.EffectiveTallyInstances() {
+		if inst.Port == port {
+			return a.getTallyClient(inst.Host, inst.Port)
+		}
+	}
+	for _, inst := range cfg.TallyInstances {
+		if inst.Port == port {
+			return a.getTallyClient(inst.Host, inst.Port)
+		}
+	}
+	return a.getTallyClient(cfg.TallyHost, port)
+}
+
+func (a *bridgeApp) tallyClientForCompanyState(st store.CompanyState, fallback *tally.Client) *tally.Client {
+	if st.SourcePort > 0 {
+		return a.tallyClientForPort(st.SourcePort)
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return a.primaryTallyClient()
+}
+
+func (a *bridgeApp) markPortOffline(key string) {
+	a.portMu.Lock()
+	if ps, ok := a.portStates[key]; ok {
+		ps.wasOnline = false
+		ps.firstSeenOnlineAt = time.Time{}
+		ps.cachedEnv = nil
+		ps.envCachedAt = time.Time{}
+	}
+	a.portMu.Unlock()
+}
+
+func isPortOfflineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return tally.IsTransportError(err) ||
+		errors.Is(err, tally.ErrTallyNotRunning) ||
+		errors.Is(err, tally.ErrTallyBusy) ||
+		errors.Is(err, tally.ErrPortCollision) ||
+		errors.Is(err, tally.ErrCircuitOpen)
+}
+
+// probeOrCacheInstance enforces the BootGraceSeconds delay on offline->online transitions
+// (letting TallyPrime spawn at 100% native speed) and caches StartupProbe results per port
+// for 15 minutes until a transport error or Tally shutdown invalidates the cache.
+func (a *bridgeApp) probeOrCacheInstance(
+	ctx context.Context,
+	inst config.TallyInstanceConfig,
+	tc *tally.Client,
+	applyBootGrace bool,
+) (*tally.Environment, time.Duration, error) {
+	key := instanceKey(inst.Host, inst.Port)
+	now := a.now()
+	grace := time.Duration(a.Config().BootGraceSeconds) * time.Second
+
+	a.portMu.Lock()
+	ps, ok := a.portStates[key]
+	if !ok {
+		ps = &portState{}
+		a.portStates[key] = ps
+	}
+	if ps.wasOnline && ps.cachedEnv != nil && now.Sub(ps.envCachedAt) < startupEnvCacheTTL {
+		env := ps.cachedEnv
+		a.portMu.Unlock()
+		return env, 0, nil
+	}
+	if applyBootGrace && grace > 0 && ps.wasOnline && ps.cachedEnv == nil && !ps.firstSeenOnlineAt.IsZero() {
+		elapsed := now.Sub(ps.firstSeenOnlineAt)
+		if elapsed < grace {
+			rem := grace - elapsed
+			a.portMu.Unlock()
+			return nil, rem, nil
+		}
+	}
+	wasOnline := ps.wasOnline
+	a.portMu.Unlock()
+
+	if !wasOnline && applyBootGrace && grace > 0 {
+		if _, err := tc.Ping(ctx); err != nil {
+			if isPortOfflineError(err) {
+				a.markPortOffline(key)
+			}
+			return nil, 0, err
+		}
+		seenAt := a.now()
+		a.portMu.Lock()
+		ps = a.portStates[key]
+		if ps == nil {
+			ps = &portState{}
+			a.portStates[key] = ps
+		}
+		ps.wasOnline = true
+		ps.firstSeenOnlineAt = seenAt
+		ps.cachedEnv = nil
+		ps.envCachedAt = time.Time{}
+		a.portMu.Unlock()
+
+		_ = a.store.AppendDiagnostic(ctx, "info", "tally", "BOOT_GRACE_WAIT",
+			fmt.Sprintf("Tally online on %s (%s:%d); waiting %ds boot grace before first sync", inst.Label, inst.Host, inst.Port, int(grace.Seconds())), nil)
+		return nil, grace, nil
+	}
+
+	env, err := tc.StartupProbe(ctx)
+	if err != nil {
+		if isPortOfflineError(err) {
+			a.markPortOffline(key)
+		}
+		return nil, 0, err
+	}
+
+	cachedAt := a.now()
+	a.portMu.Lock()
+	ps = a.portStates[key]
+	if ps == nil {
+		ps = &portState{}
+		a.portStates[key] = ps
+	}
+	ps.wasOnline = true
+	if ps.firstSeenOnlineAt.IsZero() {
+		ps.firstSeenOnlineAt = cachedAt
+	}
+	ps.cachedEnv = env
+	ps.envCachedAt = cachedAt
+	a.portMu.Unlock()
+
+	return env, 0, nil
 }
 
 func (a *bridgeApp) newCloudClient() (*cloud.Client, error) {
@@ -416,107 +781,215 @@ func (a *bridgeApp) Pair(ctx context.Context, serverURL, code, agentName string)
 	if err := a.SaveConfig(cfg); err != nil {
 		return resp, err
 	}
+	if a.sessionReg != nil {
+		a.sessionReg.Reset()
+	}
 	_ = a.store.AppendDiagnostic(ctx, "info", "pair", "PAIR_SUCCESS",
 		fmt.Sprintf("paired agent_id=%d", resp.AgentID), nil)
 	return resp, nil
 }
 
-// RunOnceCycle executes one full cycle: probe -> heartbeat -> sync -> outbox -> optional backup.
+// RunOnceCycle executes one full cycle: probe -> heartbeat -> sync -> outbox -> optional backup
+// without daemon boot-grace waiting.
 func (a *bridgeApp) RunOnceCycle(ctx context.Context, includeReports, forceBackup bool) (*OnceCycleSummary, error) {
-	return a.runCycle(ctx, includeReports, forceBackup, false)
+	return a.runCycle(ctx, includeReports, forceBackup, false, false)
 }
 
-func (a *bridgeApp) runCycle(ctx context.Context, includeReports, forceBackup, deferRequestedBackups bool) (*OnceCycleSummary, error) {
+type discoveredInstance struct {
+	inst      config.TallyInstanceConfig
+	tc        *tally.Client
+	env       *tally.Environment
+	companies []parsers.CompanyInfo
+}
+
+func (a *bridgeApp) runCycle(ctx context.Context, includeReports, forceBackup, deferRequestedBackups, daemonMode bool) (*OnceCycleSummary, error) {
 	cc, err := a.newCloudClient()
 	if err != nil {
 		return nil, err
 	}
-	tc := a.newTallyClient()
 	cfg := a.Config()
-
-	env, err := tc.StartupProbe(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("tally startup probe: %w", err)
+	instances := cfg.EffectiveTallyInstances()
+	if len(instances) == 0 {
+		return nil, errors.New("no enabled Tally instances configured")
 	}
 
-	rawCo, err := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery())
-	if err != nil {
-		return nil, fmt.Errorf("company discovery: %w", err)
-	}
-	companies, err := parsers.ParseCompanies(rawCo)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		reachable        []discoveredInstance
+		instanceErrs     []error
+		minGraceWait     time.Duration
+		inBootGraceCount int
+	)
 
-	hbCompanies := make([]cloud.HeartbeatCompanySummary, 0, len(companies))
-	for _, co := range companies {
-		hbCompanies = append(hbCompanies, cloud.HeartbeatCompanySummary{
-			CompanyGUID:   co.GUID,
-			CompanyNumber: co.CompanyNumber,
-			BooksFrom:     co.BooksFrom,
-			AltMstID:      co.AltMstID,
-			AltVchID:      co.AltVchID,
+	for _, inst := range instances {
+		tc := a.getTallyClient(inst.Host, inst.Port)
+		env, graceRem, probeErr := a.probeOrCacheInstance(ctx, inst, tc, daemonMode)
+		if probeErr != nil {
+			instanceErrs = append(instanceErrs, fmt.Errorf("%s (%s:%d): tally startup probe: %w", inst.Label, inst.Host, inst.Port, probeErr))
+			continue
+		}
+		if graceRem > 0 {
+			inBootGraceCount++
+			if minGraceWait == 0 || graceRem < minGraceWait {
+				minGraceWait = graceRem
+			}
+			continue
+		}
+
+		rawCo, coErr := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery())
+		if coErr != nil {
+			if isPortOfflineError(coErr) {
+				a.markPortOffline(instanceKey(inst.Host, inst.Port))
+			}
+			instanceErrs = append(instanceErrs, fmt.Errorf("%s (%s:%d): company discovery: %w", inst.Label, inst.Host, inst.Port, coErr))
+			continue
+		}
+		companies, parseErr := parsers.ParseCompanies(rawCo)
+		if parseErr != nil {
+			instanceErrs = append(instanceErrs, fmt.Errorf("%s (%s:%d): %w", inst.Label, inst.Host, inst.Port, parseErr))
+			continue
+		}
+
+		reachable = append(reachable, discoveredInstance{
+			inst:      inst,
+			tc:        tc,
+			env:       env,
+			companies: companies,
 		})
 	}
+
+	if len(reachable) == 0 {
+		if inBootGraceCount > 0 {
+			return &OnceCycleSummary{BootGraceWait: minGraceWait}, nil
+		}
+		return nil, errors.Join(instanceErrs...)
+	}
+
+	hbCompanies := make([]cloud.HeartbeatCompanySummary, 0)
+	primaryEnv := reachable[0].env
+	for _, ri := range reachable {
+		for _, co := range ri.companies {
+			if cfg.IsCompanyExcluded(co.IdentityHash, co.GUID) {
+				continue
+			}
+			hbCompanies = append(hbCompanies, cloud.HeartbeatCompanySummary{
+				CompanyGUID:   co.GUID,
+				CompanyNumber: co.CompanyNumber,
+				BooksFrom:     co.BooksFrom,
+				AltMstID:      co.AltMstID,
+				AltVchID:      co.AltVchID,
+				SourcePort:    ri.inst.Port,
+				SourceLabel:   ri.inst.Label,
+			})
+		}
+	}
+
 	hostname, _ := os.Hostname()
 	hbResp, err := cc.Heartbeat(ctx, cloud.HeartbeatRequest{
 		MachineName:       hostname,
 		OSVersion:         runtime.GOOS + "/" + runtime.GOARCH,
 		AgentVersion:      config.AgentVersion,
-		TallyAppName:      env.AppName,
-		TallyVersion:      env.AppVersion,
-		TallyEdition:      env.Edition,
-		IsEducationalMode: env.IsEducationalMode,
+		TallyAppName:      primaryEnv.AppName,
+		TallyVersion:      primaryEnv.AppVersion,
+		TallyEdition:      primaryEnv.Edition,
+		IsEducationalMode: primaryEnv.IsEducationalMode,
 		LoadedCompanies:   hbCompanies,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cloud heartbeat: %w", err)
 	}
 
-	syn := syncer.New(tc, cc, a.store, syncer.Config{
-		MaxChunkRows:        cfg.MaxChunkRows,
-		GentleBackfillPause: time.Duration(cfg.GentleBackfillPauseMs) * time.Millisecond,
-	})
-	syn.SetSchemaProfile(env.SchemaProfile)
-
 	summary := &OnceCycleSummary{
 		HeartbeatSent:   true,
 		BackupRequested: hbResp.BackupRequested,
-		TallyVersion:    env.AppVersion,
-		TallyEdition:    env.Edition,
+		TallyVersion:    primaryEnv.AppVersion,
+		TallyEdition:    primaryEnv.Edition,
+		BootGraceWait:   minGraceWait,
 	}
 
 	doReports := includeReports || hbResp.ReportRefreshRequested
-	for _, co := range companies {
-		res, err := syn.SyncCompanyCycle(ctx, co, doReports)
-		if err != nil {
-			return summary, fmt.Errorf("sync company %s: %w", co.CompanyNumber, err)
-		}
-		summary.SyncResults = append(summary.SyncResults, res)
+	forceReReg := hbResp.ForceSync
+	succeededInstances := 0
+	var syncErrs []error
 
-		st, stErr := a.store.GetCompanyState(ctx, co.IdentityHash)
-		if stErr == nil {
-			exec := outbox.NewExecutor(tc, cc, a.store)
-			obSummaries, obErr := exec.ProcessPending(ctx, env, st, 20)
-			if obErr != nil {
-				return summary, fmt.Errorf("outbox company %s: %w", co.CompanyNumber, obErr)
+	for _, ri := range reachable {
+		syn := syncer.New(ri.tc, cc, a.store, syncer.Config{
+			MaxChunkRows:        cfg.MaxChunkRows,
+			GentleBackfillPause: time.Duration(cfg.GentleBackfillPauseMs) * time.Millisecond,
+			Session:             a.sessionReg,
+		})
+		syn.SetSchemaProfile(ri.env.SchemaProfile)
+
+		instFailed := false
+		for _, co := range ri.companies {
+			if cfg.IsCompanyExcluded(co.IdentityHash, co.GUID) {
+				continue
 			}
-			summary.OutboxResults = append(summary.OutboxResults, obSummaries...)
-		}
-
-		if shouldRunBackupForCompany(forceBackup, hbResp, co) {
-			summary.BackupRequested = true
-			summary.BackupRequestedCompanies = append(summary.BackupRequestedCompanies, co.GUID)
-			if !deferRequestedBackups {
-				bkRes, bkErr := a.RunBackup(ctx, co.GUID, "", "", "", false)
-				if bkErr != nil {
-					return summary, fmt.Errorf("backup company %s: %w", co.CompanyNumber, bkErr)
+			res, syncErr := syn.SyncCompanyCycleWithOptions(ctx, co, syncer.CycleOptions{
+				IncludeReports:  doReports,
+				ForceReRegister: forceReReg,
+				SourcePort:      ri.inst.Port,
+				SourceLabel:     ri.inst.Label,
+			})
+			if syncErr != nil {
+				if isPortOfflineError(syncErr) {
+					a.markPortOffline(instanceKey(ri.inst.Host, ri.inst.Port))
 				}
-				summary.BackupResults = append(summary.BackupResults, bkRes)
+				errWrapped := fmt.Errorf("sync company %s (port %d): %w", co.CompanyNumber, ri.inst.Port, syncErr)
+				if len(reachable) == 1 && len(instances) == 1 {
+					return summary, errWrapped
+				}
+				syncErrs = append(syncErrs, errWrapped)
+				instFailed = true
+				break
 			}
+			summary.SyncResults = append(summary.SyncResults, res)
+
+			st, stErr := a.store.GetCompanyState(ctx, co.IdentityHash)
+			if stErr == nil {
+				outboxTC := a.tallyClientForCompanyState(st, ri.tc)
+				exec := outbox.NewExecutor(outboxTC, cc, a.store)
+				obSummaries, obErr := exec.ProcessPending(ctx, ri.env, st, 20)
+				if obErr != nil {
+					if isPortOfflineError(obErr) {
+						a.markPortOffline(instanceKey(ri.inst.Host, ri.inst.Port))
+					}
+					errWrapped := fmt.Errorf("outbox company %s (port %d): %w", co.CompanyNumber, ri.inst.Port, obErr)
+					if len(reachable) == 1 && len(instances) == 1 {
+						return summary, errWrapped
+					}
+					syncErrs = append(syncErrs, errWrapped)
+					instFailed = true
+					break
+				}
+				summary.OutboxResults = append(summary.OutboxResults, obSummaries...)
+			}
+
+			if shouldRunBackupForCompany(forceBackup, hbResp, co) {
+				summary.BackupRequested = true
+				summary.BackupRequestedCompanies = append(summary.BackupRequestedCompanies, co.GUID)
+				if !deferRequestedBackups {
+					bkRes, bkErr := a.RunBackup(ctx, co.GUID, "", "", "", false)
+					if bkErr != nil {
+						errWrapped := fmt.Errorf("backup company %s (port %d): %w", co.CompanyNumber, ri.inst.Port, bkErr)
+						if len(reachable) == 1 && len(instances) == 1 {
+							return summary, errWrapped
+						}
+						syncErrs = append(syncErrs, errWrapped)
+						instFailed = true
+						break
+					}
+					summary.BackupResults = append(summary.BackupResults, bkRes)
+				}
+			}
+		}
+		if !instFailed {
+			succeededInstances++
 		}
 	}
 
+	if succeededInstances == 0 && len(syncErrs) > 0 {
+		return summary, errors.Join(syncErrs...)
+	}
 	return summary, nil
 }
 
@@ -560,47 +1033,83 @@ func (a *bridgeApp) RunReconcileAll(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	tc := a.newTallyClient()
-	env, err := tc.StartupProbe(ctx)
-	if err != nil {
-		return nil, err
+	cfg := a.Config()
+	instances := cfg.EffectiveTallyInstances()
+	if len(instances) == 0 {
+		return nil, errors.New("no enabled Tally instances configured")
 	}
-	rawCo, err := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery())
-	if err != nil {
-		return nil, err
-	}
-	companies, err := parsers.ParseCompanies(rawCo)
-	if err != nil {
-		return nil, err
-	}
-
-	syn := syncer.New(tc, cc, a.store, syncer.Config{MaxChunkRows: a.Config().MaxChunkRows})
-	syn.SetSchemaProfile(env.SchemaProfile)
 
 	type recOut struct {
 		CompanyNumber string `json:"company_number"`
+		SourcePort    int    `json:"source_port,omitempty"`
 		Deleted       int    `json:"deleted"`
 		NumberShifts  int    `json:"number_shifts"`
 	}
 	var results []recOut
-	for _, co := range companies {
-		st, err := a.store.GetCompanyState(ctx, co.IdentityHash)
-		if err != nil {
+	var errs []error
+	succeeded := 0
+
+	for _, inst := range instances {
+		tc := a.getTallyClient(inst.Host, inst.Port)
+		env, _, envErr := a.probeOrCacheInstance(ctx, inst, tc, false)
+		if envErr != nil {
+			errs = append(errs, fmt.Errorf("%s (%s:%d): %w", inst.Label, inst.Host, inst.Port, envErr))
 			continue
 		}
-		from, err := tally.ParseTallyDate(co.StartingFrom)
-		if err != nil {
-			from = tally.TallyDate("20000101")
+		rawCo, coErr := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery())
+		if coErr != nil {
+			if isPortOfflineError(coErr) {
+				a.markPortOffline(instanceKey(inst.Host, inst.Port))
+			}
+			errs = append(errs, fmt.Errorf("%s (%s:%d): %w", inst.Label, inst.Host, inst.Port, coErr))
+			continue
 		}
-		to, err := tally.ParseTallyDate(co.EndingAt)
-		if err != nil {
-			to = tally.TallyDate("20991231")
+		companies, parseErr := parsers.ParseCompanies(rawCo)
+		if parseErr != nil {
+			errs = append(errs, parseErr)
+			continue
 		}
-		del, shifts, err := syn.ReconcileCompany(ctx, st, co, from, to.AddDays(30), true)
-		if err != nil {
-			return results, err
+
+		for _, co := range companies {
+			if cfg.IsCompanyExcluded(co.IdentityHash, co.GUID) {
+				continue
+			}
+			st, stErr := a.store.GetCompanyState(ctx, co.IdentityHash)
+			if stErr != nil {
+				continue
+			}
+			companyTC := a.tallyClientForCompanyState(st, tc)
+			syn := syncer.New(companyTC, cc, a.store, syncer.Config{
+				MaxChunkRows: cfg.MaxChunkRows,
+				Session:      a.sessionReg,
+			})
+			syn.SetSchemaProfile(env.SchemaProfile)
+
+			from, err := tally.ParseTallyDate(co.StartingFrom)
+			if err != nil {
+				from = tally.TallyDate("20000101")
+			}
+			to, err := tally.ParseTallyDate(co.EndingAt)
+			if err != nil {
+				to = tally.TallyDate("20991231")
+			}
+			del, shifts, err := syn.ReconcileCompany(ctx, st, co, from, to.AddDays(30), true)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			results = append(results, recOut{
+				CompanyNumber: co.CompanyNumber,
+				SourcePort:    inst.Port,
+				Deleted:       del,
+				NumberShifts:  shifts,
+			})
 		}
-		results = append(results, recOut{CompanyNumber: co.CompanyNumber, Deleted: del, NumberShifts: shifts})
+		succeeded++
+	}
+
+	if succeeded == 0 && len(errs) > 0 {
+		return results, errors.Join(errs...)
 	}
 	return results, nil
 }
@@ -643,34 +1152,8 @@ func (a *bridgeApp) RunBackup(
 		}
 	}
 
-	tc := a.newTallyClient()
-	var tallyVersion, tallyDirectory string
-	if env, err := tc.StartupProbe(ctx); err == nil && env != nil {
-		tallyVersion = strings.TrimSpace(strings.TrimSpace(env.AppName) + " " + strings.TrimSpace(env.AppVersion))
-		if rawCo, coErr := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery()); coErr == nil {
-			if companies, pErr := parsers.ParseCompanies(rawCo); pErr == nil {
-				for _, co := range companies {
-					if (companyGUID != "" && strings.EqualFold(co.GUID, companyGUID)) ||
-						(st.CompanyNumber != "" && strings.EqualFold(co.CompanyNumber, st.CompanyNumber)) ||
-						(companyGUID == "" && st.CompanyNumber == "") {
-						if co.Directory != "" {
-							tallyDirectory = co.Directory
-						}
-						if st.CompanyNumber == "" {
-							st.CompanyNumber = co.CompanyNumber
-						}
-						if st.CompanyName == "" {
-							st.CompanyName = co.Name
-						}
-						if st.CompanyGUID == "" {
-							st.CompanyGUID = co.GUID
-						}
-						break
-					}
-				}
-			}
-		}
-	}
+	// Route strictly to the exact Tally port hosting this company (never cross Pakka/Kaccha ports!).
+	tc, tallyVersion, tallyDirectory := a.resolveBackupTallyClient(ctx, companyGUID, &st)
 
 	var cc backup.CloudBackupClient
 	if !skipUpload {
@@ -698,6 +1181,64 @@ func (a *bridgeApp) RunBackup(
 		SkipUpload:         skipUpload,
 		LocalOutputPath:    localOut,
 	})
+}
+
+func (a *bridgeApp) resolveBackupTallyClient(ctx context.Context, companyGUID string, st *store.CompanyState) (*tally.Client, string, string) {
+	inspect := func(tc *tally.Client) (matched bool, version, dir string) {
+		env, err := tc.StartupProbe(ctx)
+		if err != nil || env == nil {
+			return false, "", ""
+		}
+		version = strings.TrimSpace(strings.TrimSpace(env.AppName) + " " + strings.TrimSpace(env.AppVersion))
+		rawCo, coErr := tc.SendXML(ctx, tally.PriorityLightRead, tally.RetryProbe, 0, envelopes.CompanyDiscovery())
+		if coErr != nil {
+			return false, version, ""
+		}
+		companies, pErr := parsers.ParseCompanies(rawCo)
+		if pErr != nil {
+			return false, version, ""
+		}
+		for _, co := range companies {
+			if (companyGUID != "" && strings.EqualFold(co.GUID, companyGUID)) ||
+				(st.CompanyNumber != "" && strings.EqualFold(co.CompanyNumber, st.CompanyNumber)) ||
+				(companyGUID == "" && st.CompanyNumber == "") {
+				if co.Directory != "" {
+					dir = co.Directory
+				}
+				if st.CompanyNumber == "" {
+					st.CompanyNumber = co.CompanyNumber
+				}
+				if st.CompanyName == "" {
+					st.CompanyName = co.Name
+				}
+				if st.CompanyGUID == "" {
+					st.CompanyGUID = co.GUID
+				}
+				return true, version, dir
+			}
+		}
+		return false, version, ""
+	}
+
+	if st.SourcePort > 0 {
+		tc := a.tallyClientForPort(st.SourcePort)
+		_, version, dir := inspect(tc)
+		return tc, version, dir
+	}
+
+	instances := a.Config().EffectiveTallyInstances()
+	for _, inst := range instances {
+		tc := a.getTallyClient(inst.Host, inst.Port)
+		if matched, version, dir := inspect(tc); matched {
+			st.SourcePort = inst.Port
+			st.SourceLabel = inst.Label
+			return tc, version, dir
+		}
+	}
+
+	primary := a.primaryTallyClient()
+	_, version, dir := inspect(primary)
+	return primary, version, dir
 }
 
 func (a *bridgeApp) ensureRecoveryKey() (string, error) {
@@ -740,12 +1281,21 @@ func (a *bridgeApp) RunDaemon(ctx context.Context, withTray bool) error {
 			Tooltip:    "OpenTally Bridge",
 			LocalUIURL: a.localUISrv.URL(),
 		}, tray.Callbacks{
-			OnOpenUI:      func() { _ = tray.OpenBrowser(a.localUISrv.URL()) },
-			OnSyncNow:     a.Wake,
+			OnOpenUI:  func() { _ = openBrowserFunc(a.localUISrv.URL()) },
+			OnSyncNow: a.Wake,
+			OnTogglePause: func() {
+				if a.IsPaused() {
+					a.ResumeSync()
+				} else {
+					a.PauseFor(time.Hour)
+				}
+			},
 			OnBackupNow:   func() { _, _ = a.RunBackup(runCtx, "", "", "", "", false) },
 			OnPowerResume: a.Wake,
 			OnQuit:        cancel,
 		})
+		a.setTrayController(ctrl)
+		defer a.setTrayController(nil)
 	}
 
 	wg.Add(1)
@@ -786,18 +1336,48 @@ func (a *bridgeApp) pollLoop(ctx context.Context, ctrl tray.Controller) {
 }
 
 func (a *bridgeApp) runPollTick(ctx context.Context, ctrl tray.Controller) time.Duration {
-	if ctrl != nil {
-		ctrl.UpdateStatus(tray.Status{State: "syncing", Tooltip: "OpenTally Bridge — Syncing...", LocalUIURL: a.localUISrv.URL()})
+	if until := a.PausedUntil(); !until.IsZero() {
+		if ctrl != nil {
+			ctrl.UpdateStatus(tray.Status{
+				State:       "paused",
+				Paused:      true,
+				PausedUntil: until,
+				Tooltip:     fmt.Sprintf("OpenTally Bridge — Paused until %s", until.Local().Format("15:04")),
+				LocalUIURL:  a.localUIURL(),
+			})
+		}
+		rem := until.Sub(a.now())
+		if rem <= 0 {
+			return time.Second
+		}
+		interval := time.Duration(a.Config().PollIntervalSeconds) * time.Second
+		if interval < 5*time.Second {
+			interval = time.Duration(config.DefaultPollIntervalSeconds) * time.Second
+		}
+		if rem < interval {
+			return rem
+		}
+		return interval
 	}
-	summary, err := a.runCycle(ctx, false, false, true)
+
+	if ctrl != nil {
+		ctrl.UpdateStatus(tray.Status{State: "syncing", Tooltip: "OpenTally Bridge — Syncing...", LocalUIURL: a.localUIURL()})
+	}
+	summary, err := a.runCycle(ctx, false, false, true, true)
 	if err == nil && summary != nil && (summary.BackupRequested || len(summary.BackupRequestedCompanies) > 0) {
 		a.runScheduledBackups(ctx, ctrl, summary)
 	}
 	if ctrl != nil {
 		if err != nil {
-			ctrl.UpdateStatus(tray.Status{State: "offline", Tooltip: "OpenTally Bridge — Waiting for Tally/Cloud", LocalUIURL: a.localUISrv.URL()})
+			ctrl.UpdateStatus(tray.Status{State: "offline", Tooltip: "OpenTally Bridge — Waiting for Tally/Cloud", LocalUIURL: a.localUIURL()})
+		} else if summary != nil && !summary.HeartbeatSent && summary.BootGraceWait > 0 {
+			ctrl.UpdateStatus(tray.Status{
+				State:      "online",
+				Tooltip:    fmt.Sprintf("OpenTally Bridge — Tally starting (waiting %ds)...", int(summary.BootGraceWait.Seconds()+0.5)),
+				LocalUIURL: a.localUIURL(),
+			})
 		} else {
-			ctrl.UpdateStatus(tray.Status{State: "online", Tooltip: "OpenTally Bridge — Connected & Synced", LocalUIURL: a.localUISrv.URL()})
+			ctrl.UpdateStatus(tray.Status{State: "online", Tooltip: "OpenTally Bridge — Connected & Synced", LocalUIURL: a.localUIURL()})
 		}
 	}
 	return nextPollDelay(a.Config().PollIntervalSeconds, summary)
@@ -819,7 +1399,7 @@ func (a *bridgeApp) runScheduledBackups(ctx context.Context, ctrl tray.Controlle
 			ctrl.UpdateStatus(tray.Status{
 				State:      "syncing",
 				Tooltip:    "OpenTally Bridge — Running scheduled cloud backup...",
-				LocalUIURL: a.localUISrv.URL(),
+				LocalUIURL: a.localUIURL(),
 			})
 		}
 		_ = a.store.AppendDiagnostic(ctx, "info", "backup", "AUTO_BACKUP_STARTED",
@@ -849,7 +1429,7 @@ func (a *bridgeApp) isBackupOnCooldown(companyGUID string) bool {
 	if !ok {
 		return false
 	}
-	return time.Since(failedAt) < a.backupRetryCooldown
+	return a.now().Sub(failedAt) < a.backupRetryCooldown
 }
 
 func (a *bridgeApp) markBackupFailed(companyGUID string) {
@@ -858,7 +1438,7 @@ func (a *bridgeApp) markBackupFailed(companyGUID string) {
 	if a.backupFailedAt == nil {
 		a.backupFailedAt = make(map[string]time.Time)
 	}
-	a.backupFailedAt[companyGUID] = time.Now()
+	a.backupFailedAt[companyGUID] = a.now()
 }
 
 func (a *bridgeApp) clearBackupCooldown(companyGUID string) {
@@ -870,12 +1450,15 @@ func (a *bridgeApp) clearBackupCooldown(companyGUID string) {
 func nextPollDelay(pollIntervalSeconds int, summary *OnceCycleSummary) time.Duration {
 	interval := time.Duration(pollIntervalSeconds) * time.Second
 	if interval < 5*time.Second {
-		interval = 20 * time.Second
+		interval = time.Duration(config.DefaultPollIntervalSeconds) * time.Second
 	}
 	if summary == nil {
 		return interval
 	}
 	var shortest time.Duration
+	if summary.BootGraceWait > 0 {
+		shortest = summary.BootGraceWait
+	}
 	for _, r := range summary.SyncResults {
 		if !r.NeedsFollowUp {
 			continue

@@ -64,6 +64,8 @@ func DefaultClientConfig() ClientConfig {
 // Client communicates with TallyPrime / Tally.ERP 9 strictly over explicit IPv4 HTTP
 // serialized through TallyGate.
 type Client struct {
+	host             string
+	port             int
 	endpoint         string
 	maxInboundBytes  int64
 	pingTimeout      time.Duration
@@ -110,7 +112,7 @@ func NewClient(cfg ClientConfig) *Client {
 	if httpClient == nil {
 		dialer := &net.Dialer{
 			Timeout:   3 * time.Second,
-			KeepAlive: 30 * time.Second,
+			KeepAlive: -1,
 		}
 		transport := &http.Transport{
 			Proxy: nil, // Never route loopback Tally traffic through system HTTP proxies.
@@ -118,9 +120,9 @@ func NewClient(cfg ClientConfig) *Client {
 				// Force explicit IPv4 (tcp4) to avoid Windows ::1 2-second fallback delay.
 				return dialer.DialContext(ctx, "tcp4", addr)
 			},
-			MaxIdleConns:        2,
-			MaxIdleConnsPerHost: 2,
-			IdleConnTimeout:     30 * time.Second,
+			// Close loopback TCP sockets immediately after each short XML call so Tally's
+			// single-threaded HTTP listener (or a second Tally instance) never stalls on idle keep-alives.
+			DisableKeepAlives: true,
 		}
 		httpClient = &http.Client{Transport: transport}
 	}
@@ -131,6 +133,8 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 
 	c := &Client{
+		host:             cfg.Host,
+		port:             cfg.Port,
 		endpoint:         fmt.Sprintf("http://%s:%d/", cfg.Host, cfg.Port),
 		maxInboundBytes:  cfg.MaxInboundBytes,
 		pingTimeout:      cfg.PingTimeout,
@@ -160,6 +164,16 @@ func (c *Client) Gate() *TallyGate {
 // Endpoint returns the configured Tally HTTP base URL.
 func (c *Client) Endpoint() string {
 	return c.endpoint
+}
+
+// Host returns the configured Tally loopback host.
+func (c *Client) Host() string {
+	return c.host
+}
+
+// Port returns the configured Tally HTTP port.
+func (c *Client) Port() int {
+	return c.port
 }
 
 // Ping executes GET http://127.0.0.1:<port>/ and verifies "Tally" in the response body

@@ -671,3 +671,140 @@ func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestDualTallyDiagnosticsPauseResumeAndConfigAPI(t *testing.T) {
+	mtPakka := mocktally.New()
+	defer mtPakka.Close()
+	mtPakka.SetCompany("Pakka Traders Pvt Ltd", "100001", "guid-pakka-1")
+
+	mtKaccha := mocktally.New()
+	defer mtKaccha.Close()
+	mtKaccha.SetCompany("Kaccha Estimate Books", "100002", "guid-kaccha-2")
+
+	cloudSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloudSrv.Close()
+
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = cloudSrv.URL
+	cfg.TallyHost = mtPakka.Host
+	cfg.TallyPort = mtPakka.Port
+	cfg.TallyInstances = []config.TallyInstanceConfig{
+		{Label: "Pakka Tally", Host: mtPakka.Host, Port: mtPakka.Port, Enabled: true},
+		{Label: "Kaccha Tally", Host: mtKaccha.Host, Port: mtKaccha.Port, Enabled: true},
+	}
+	cfg.ExcludedCompanies = []string{mtKaccha.Company.IdentityHash}
+
+	var pausedUntil time.Time
+	srv, err := NewServer(Dependencies{
+		Port:       19450,
+		GetConfig:  func() config.AgentConfig { return cfg },
+		SaveConfig: func(c config.AgentConfig) error { cfg = c; return nil },
+		GetCredentials: func() (config.Credentials, error) {
+			return config.Credentials{AgentID: 12, DeviceToken: "tok", HMACSecret: "sec"}, nil
+		},
+		TallyClientForPort: func(_ string, port int) *tally.Client {
+			if port == mtKaccha.Port {
+				return mtKaccha.NewClient(0)
+			}
+			return mtPakka.NewClient(0)
+		},
+		PauseSync: func(d time.Duration) time.Time {
+			pausedUntil = time.Now().Add(d)
+			return pausedUntil
+		},
+		ResumeSync: func() {
+			pausedUntil = time.Time{}
+		},
+		PausedUntil: func() time.Time {
+			return pausedUntil
+		},
+		CloudPingClient: cloudSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Diagnostics reports BOTH instances and BOTH loaded companies with SourcePort & Excluded flags.
+	diagReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19450/api/diagnostics", nil)
+	diagReq.Host = "127.0.0.1:19450"
+	diagRec := httptest.NewRecorder()
+	h.ServeHTTP(diagRec, diagReq)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diagnostics expected 200, got %d", diagRec.Code)
+	}
+	var diag DiagnosticsReport
+	if err := json.Unmarshal(diagRec.Body.Bytes(), &diag); err != nil {
+		t.Fatal(err)
+	}
+	if diag.OverallStatus != "ok" || len(diag.Instances) != 2 || len(diag.LoadedCompanies) != 2 {
+		t.Fatalf("expected 2 online instances & 2 companies, got overall=%s instances=%d companies=%d", diag.OverallStatus, len(diag.Instances), len(diag.LoadedCompanies))
+	}
+	if diag.LoadedCompanies[0].SourcePort != mtPakka.Port || diag.LoadedCompanies[0].Excluded {
+		t.Fatalf("unexpected Pakka company diagnostics: %+v", diag.LoadedCompanies[0])
+	}
+	if diag.LoadedCompanies[1].SourcePort != mtKaccha.Port || !diag.LoadedCompanies[1].Excluded {
+		t.Fatalf("unexpected Kaccha company diagnostics: %+v", diag.LoadedCompanies[1])
+	}
+
+	// 2. Dashboard renders Dual-Tally controls, preset button, boot_grace_seconds, and pause button.
+	dashReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19450/", nil)
+	dashReq.Host = "127.0.0.1:19450"
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", dashRec.Code)
+	}
+	html := dashRec.Body.String()
+	for _, want := range []string{"+ Add Second Tally (Port 9001 — Kaccha)", "Pause Sync (1 Hour)", "boot_grace_seconds", "Pakka Traders Pvt Ltd", "Kaccha Estimate Books", "Paused Locally"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing %q", want)
+		}
+	}
+
+	// 3. POST /api/pause and POST /api/resume work with CSRF protection.
+	pauseReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19450/api/pause", strings.NewReader(`{"minutes":60}`))
+	pauseReq.Host = "127.0.0.1:19450"
+	pauseReq.Header.Set("Origin", "http://127.0.0.1:19450")
+	pauseReq.Header.Set("Content-Type", "application/json")
+	pauseReq.Header.Set("X-CSRF-Token", srv.CSRFToken())
+	pauseRec := httptest.NewRecorder()
+	h.ServeHTTP(pauseRec, pauseReq)
+	if pauseRec.Code != http.StatusOK || pausedUntil.IsZero() {
+		t.Fatalf("POST /api/pause failed: code=%d body=%s", pauseRec.Code, pauseRec.Body.String())
+	}
+
+	resumeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19450/api/resume", strings.NewReader(`{}`))
+	resumeReq.Host = "127.0.0.1:19450"
+	resumeReq.Header.Set("Origin", "http://127.0.0.1:19450")
+	resumeReq.Header.Set("Content-Type", "application/json")
+	resumeReq.Header.Set("X-CSRF-Token", srv.CSRFToken())
+	resumeRec := httptest.NewRecorder()
+	h.ServeHTTP(resumeRec, resumeReq)
+	if resumeRec.Code != http.StatusOK || !pausedUntil.IsZero() {
+		t.Fatalf("POST /api/resume failed: code=%d body=%s", resumeRec.Code, resumeRec.Body.String())
+	}
+
+	// 4. POST /api/config persists BootGraceSeconds=0, TallyInstances, and ExcludedCompanies.
+	savePayload, _ := json.Marshal(map[string]any{
+		"poll_interval_seconds": 60,
+		"boot_grace_seconds":    0,
+		"tally_instances": []config.TallyInstanceConfig{
+			{Label: "Pakka Tally", Host: "127.0.0.1", Port: 9000, Enabled: true},
+			{Label: "Kaccha Tally", Host: "127.0.0.1", Port: 9001, Enabled: true},
+		},
+		"excluded_companies": []string{"hash-skip-1"},
+	})
+	saveReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19450/api/config", bytes.NewReader(savePayload))
+	saveReq.Host = "127.0.0.1:19450"
+	saveReq.Header.Set("Origin", "http://127.0.0.1:19450")
+	saveReq.Header.Set("Content-Type", "application/json")
+	saveReq.Header.Set("X-CSRF-Token", srv.CSRFToken())
+	saveRec := httptest.NewRecorder()
+	h.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusOK || cfg.BootGraceSeconds != 0 || len(cfg.TallyInstances) != 2 || len(cfg.ExcludedCompanies) != 1 {
+		t.Fatalf("POST /api/config dual-Tally save failed: code=%d cfg=%+v body=%s", saveRec.Code, cfg, saveRec.Body.String())
+	}
+}

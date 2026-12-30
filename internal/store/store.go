@@ -50,6 +50,8 @@ type CompanyState struct {
 	LastReportSyncAt     string
 	VoucherNumberingJSON string
 	FolderOverride       string
+	SourcePort           int
+	SourceLabel          string
 	UpdatedAt            string
 }
 
@@ -218,8 +220,8 @@ INSERT INTO company_states (
 	formal_name, gstin, state_name, books_from, starting_from, ending_at,
 	last_voucher_date, min_writable_date, is_sandbox, is_edit_log_enabled,
 	last_master_alter_id, last_voucher_alter_id, last_synced_at, last_reconciled_at,
-	last_report_sync_at, voucher_numbering_json, folder_override, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	last_report_sync_at, voucher_numbering_json, folder_override, source_port, source_label, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(identity_hash) DO UPDATE SET
 	tally_company_id      = CASE WHEN excluded.tally_company_id > 0 THEN excluded.tally_company_id ELSE company_states.tally_company_id END,
 	company_guid          = excluded.company_guid,
@@ -242,6 +244,8 @@ ON CONFLICT(identity_hash) DO UPDATE SET
 	last_report_sync_at   = CASE WHEN excluded.last_report_sync_at <> '' THEN excluded.last_report_sync_at ELSE company_states.last_report_sync_at END,
 	voucher_numbering_json= CASE WHEN excluded.voucher_numbering_json <> '[]' THEN excluded.voucher_numbering_json ELSE company_states.voucher_numbering_json END,
 	folder_override       = CASE WHEN excluded.folder_override <> '' THEN excluded.folder_override ELSE company_states.folder_override END,
+	source_port           = CASE WHEN excluded.source_port > 0 THEN excluded.source_port ELSE company_states.source_port END,
+	source_label          = CASE WHEN excluded.source_label <> '' THEN excluded.source_label ELSE company_states.source_label END,
 	updated_at            = excluded.updated_at;`
 
 	_, err := s.db.ExecContext(ctx, q,
@@ -249,7 +253,7 @@ ON CONFLICT(identity_hash) DO UPDATE SET
 		st.FormalName, st.GSTIN, st.StateName, st.BooksFrom, st.StartingFrom, st.EndingAt,
 		st.LastVoucherDate, st.MinWritableDate, boolToInt(st.IsSandbox), boolToInt(st.IsEditLogEnabled),
 		st.LastMasterAlterID, st.LastVoucherAlterID, st.LastSyncedAt, st.LastReconciledAt,
-		st.LastReportSyncAt, st.VoucherNumberingJSON, st.FolderOverride, now,
+		st.LastReportSyncAt, st.VoucherNumberingJSON, st.FolderOverride, st.SourcePort, st.SourceLabel, now,
 	)
 	if err != nil {
 		return fmt.Errorf("store: upsert company_state: %w", err)
@@ -265,7 +269,7 @@ SELECT
 	formal_name, gstin, state_name, books_from, starting_from, ending_at,
 	last_voucher_date, min_writable_date, is_sandbox, is_edit_log_enabled,
 	last_master_alter_id, last_voucher_alter_id, last_synced_at, last_reconciled_at,
-	last_report_sync_at, voucher_numbering_json, folder_override, updated_at
+	last_report_sync_at, voucher_numbering_json, folder_override, source_port, source_label, updated_at
 FROM company_states WHERE identity_hash = ?;`
 
 	var st CompanyState
@@ -275,7 +279,7 @@ FROM company_states WHERE identity_hash = ?;`
 		&st.FormalName, &st.GSTIN, &st.StateName, &st.BooksFrom, &st.StartingFrom, &st.EndingAt,
 		&st.LastVoucherDate, &st.MinWritableDate, &isSandbox, &isEditLog,
 		&st.LastMasterAlterID, &st.LastVoucherAlterID, &st.LastSyncedAt, &st.LastReconciledAt,
-		&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.UpdatedAt,
+		&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.SourcePort, &st.SourceLabel, &st.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, ErrNotFound
@@ -348,7 +352,7 @@ SELECT
 	formal_name, gstin, state_name, books_from, starting_from, ending_at,
 	last_voucher_date, min_writable_date, is_sandbox, is_edit_log_enabled,
 	last_master_alter_id, last_voucher_alter_id, last_synced_at, last_reconciled_at,
-	last_report_sync_at, voucher_numbering_json, folder_override, updated_at
+	last_report_sync_at, voucher_numbering_json, folder_override, source_port, source_label, updated_at
 FROM company_states WHERE company_guid = ? ORDER BY updated_at DESC LIMIT 1;`
 
 	var st CompanyState
@@ -358,7 +362,7 @@ FROM company_states WHERE company_guid = ? ORDER BY updated_at DESC LIMIT 1;`
 		&st.FormalName, &st.GSTIN, &st.StateName, &st.BooksFrom, &st.StartingFrom, &st.EndingAt,
 		&st.LastVoucherDate, &st.MinWritableDate, &isSandbox, &isEditLog,
 		&st.LastMasterAlterID, &st.LastVoucherAlterID, &st.LastSyncedAt, &st.LastReconciledAt,
-		&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.UpdatedAt,
+		&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.SourcePort, &st.SourceLabel, &st.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, ErrNotFound
@@ -379,7 +383,7 @@ SELECT
 	formal_name, gstin, state_name, books_from, starting_from, ending_at,
 	last_voucher_date, min_writable_date, is_sandbox, is_edit_log_enabled,
 	last_master_alter_id, last_voucher_alter_id, last_synced_at, last_reconciled_at,
-	last_report_sync_at, voucher_numbering_json, folder_override, updated_at
+	last_report_sync_at, voucher_numbering_json, folder_override, source_port, source_label, updated_at
 FROM company_states ORDER BY updated_at DESC;`
 
 	rows, err := s.db.QueryContext(ctx, q)
@@ -397,7 +401,7 @@ FROM company_states ORDER BY updated_at DESC;`
 			&st.FormalName, &st.GSTIN, &st.StateName, &st.BooksFrom, &st.StartingFrom, &st.EndingAt,
 			&st.LastVoucherDate, &st.MinWritableDate, &isSandbox, &isEditLog,
 			&st.LastMasterAlterID, &st.LastVoucherAlterID, &st.LastSyncedAt, &st.LastReconciledAt,
-			&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.UpdatedAt,
+			&st.LastReportSyncAt, &st.VoucherNumberingJSON, &st.FolderOverride, &st.SourcePort, &st.SourceLabel, &st.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan company_state: %w", err)
 		}

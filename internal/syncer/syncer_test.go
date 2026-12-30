@@ -21,6 +21,7 @@ type recordingSink struct {
 	mu                 sync.Mutex
 	nextCompanyID      int64
 	companyIDByHash    map[string]int64
+	registerReqs       []cloud.CompanyRegisterRequest
 	mastersBatches     []cloud.IngestMastersRequest
 	voucherBatches     []cloud.IngestVouchersRequest
 	balanceBatches     []cloud.IngestBalancesRequest
@@ -39,6 +40,7 @@ func newRecordingSink() *recordingSink {
 func (r *recordingSink) RegisterCompany(_ context.Context, req cloud.CompanyRegisterRequest) (*cloud.CompanyRegisterResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.registerReqs = append(r.registerReqs, req)
 	hash := tally.CompanyIdentityHash(req.CompanyGUID, req.CompanyNumber, req.BooksFrom)
 	id, ok := r.companyIDByHash[hash]
 	if !ok {
@@ -293,5 +295,82 @@ func Test3TierReconciliationBackupRollbackAndFYSplit(t *testing.T) {
 	}
 	if !fyRes.FYSplitDetected || fyRes.IdentityHash == oldHash {
 		t.Fatalf("expected FYSplitDetected=true with new identity_hash, got %+v", fyRes)
+	}
+}
+
+func TestIdlePollFastPathSkipsRegisterAndBookExtent(t *testing.T) {
+	if syncer.DefaultFollowUpDelay != 30*time.Second {
+		t.Fatalf("expected DefaultFollowUpDelay=30s, got %v", syncer.DefaultFollowUpDelay)
+	}
+	if syncer.DefaultMaxChunkRows != 200 {
+		t.Fatalf("expected DefaultMaxChunkRows=200, got %d", syncer.DefaultMaxChunkRows)
+	}
+
+	ctx := context.Background()
+	mock := mocktally.New()
+	defer mock.Close()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "idle.db"))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	sink := newRecordingSink()
+	session := syncer.NewSessionRegistry()
+	s := syncer.New(mock.NewClient(0), sink, st, syncer.Config{Session: session})
+
+	// 1. Initial sync registers company with SourcePort/SourceLabel and commits watermarks.
+	res1, err := s.SyncCompanyCycleWithOptions(ctx, mock.Company, syncer.CycleOptions{
+		SourcePort:  9001,
+		SourceLabel: "Kaccha Tally",
+	})
+	if err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if res1.IdleSkipped || res1.SourcePort != 9001 || res1.SourceLabel != "Kaccha Tally" {
+		t.Fatalf("unexpected initial cycle result: %+v", res1)
+	}
+	if len(sink.registerReqs) != 1 || sink.registerReqs[0].SourcePort != 9001 || sink.registerReqs[0].SourceLabel != "Kaccha Tally" {
+		t.Fatalf("expected SourcePort=9001 & SourceLabel in RegisterCompany, got %+v", sink.registerReqs)
+	}
+
+	// 2. Idle tick (same session, unchanged AlterIDs) MUST skip RegisterCompany AND both fetchExtent calls!
+	mock.ClearRequests()
+	sink.registerReqs = nil
+	s2 := syncer.New(mock.NewClient(0), sink, st, syncer.Config{Session: session})
+	res2, err := s2.SyncCompanyCycleWithOptions(ctx, mock.Company, syncer.CycleOptions{
+		SourcePort:  9001,
+		SourceLabel: "Kaccha Tally",
+	})
+	if err != nil {
+		t.Fatalf("idle sync failed: %v", err)
+	}
+	if !res2.IdleSkipped {
+		t.Fatalf("expected IdleSkipped=true on unchanged AlterIDs, got %+v", res2)
+	}
+	if len(sink.registerReqs) != 0 {
+		t.Fatalf("expected 0 RegisterCompany calls on idle tick, got %d", len(sink.registerReqs))
+	}
+	if got := len(mock.Requests()); got != 0 {
+		t.Fatalf("expected 0 Tally fetchExtent requests on idle tick, got %d", got)
+	}
+
+	// 3. ForceReRegister with unchanged AlterIDs runs opening fetchExtent ONLY (skips closing fetchExtent!).
+	mock.ClearRequests()
+	sink.registerReqs = nil
+	res3, err := s2.SyncCompanyCycleWithOptions(ctx, mock.Company, syncer.CycleOptions{
+		ForceReRegister: true,
+		SourcePort:      9001,
+		SourceLabel:     "Kaccha Tally",
+	})
+	if err != nil {
+		t.Fatalf("force re-register sync failed: %v", err)
+	}
+	if res3.IdleSkipped || len(sink.registerReqs) != 1 {
+		t.Fatalf("expected 1 RegisterCompany on ForceReRegister, got idle=%v regs=%d", res3.IdleSkipped, len(sink.registerReqs))
+	}
+	if got := len(mock.Requests()); got != 1 {
+		t.Fatalf("expected strictly 1 opening fetchExtent (closing skipped when unchanged), got %d", got)
 	}
 }

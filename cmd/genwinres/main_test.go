@@ -8,7 +8,7 @@ import (
 )
 
 func TestBuildSysoAndLinkWindowsPE(t *testing.T) {
-	meta := DefaultMetadata("1.0.2")
+	meta := DefaultMetadata("1.0.3")
 	syso, err := BuildSyso(meta)
 	if err != nil {
 		t.Fatalf("BuildSyso failed: %v", err)
@@ -50,11 +50,11 @@ func TestBuildSysoAndLinkWindowsPE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyPE failed: %v", err)
 	}
-	if rep.FixedFileVersion != "1.0.2.0" {
-		t.Fatalf("expected FixedFileVersion 1.0.2.0, got %q", rep.FixedFileVersion)
+	if rep.FixedFileVersion != "1.0.3.0" {
+		t.Fatalf("expected FixedFileVersion 1.0.3.0, got %q", rep.FixedFileVersion)
 	}
-	if rep.VersionStrings["FileVersion"] != "1.0.2.0" {
-		t.Fatalf("expected FileVersion 1.0.2.0, got %q", rep.VersionStrings["FileVersion"])
+	if rep.VersionStrings["FileVersion"] != "1.0.3.0" {
+		t.Fatalf("expected FileVersion 1.0.3.0, got %q", rep.VersionStrings["FileVersion"])
 	}
 	if rep.VersionStrings["ProductName"] != "OpenTally Bridge" {
 		t.Fatalf("expected ProductName OpenTally Bridge, got %q", rep.VersionStrings["ProductName"])

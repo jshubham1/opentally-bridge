@@ -45,10 +45,11 @@ const (
 	idiApplication = 32512
 	swShowNormal   = 1
 
-	menuIDOpenUI    = 1001
-	menuIDSyncNow   = 1002
-	menuIDBackupNow = 1003
-	menuIDQuit      = 1004
+	menuIDOpenUI      = 1001
+	menuIDSyncNow     = 1002
+	menuIDBackupNow   = 1003
+	menuIDQuit        = 1004
+	menuIDTogglePause = 1005
 )
 
 var (
@@ -329,6 +330,7 @@ func (t *winTrayController) deleteIcon() {
 func (t *winTrayController) showContextMenu() {
 	t.mu.Lock()
 	hwnd := t.hwnd
+	paused := t.status.Paused
 	t.mu.Unlock()
 	if hwnd == 0 {
 		return
@@ -342,8 +344,14 @@ func (t *winTrayController) showContextMenu() {
 		_, _, _ = procDestroyMenu.Call(hMenu)
 	}()
 
+	pauseLabel := "Pause Sync (1 Hour)"
+	if paused {
+		pauseLabel = "Resume Sync"
+	}
+
 	appendMenuItem(hMenu, mfString, menuIDOpenUI, "Open OpenTally Bridge UI")
 	appendMenuItem(hMenu, mfString, menuIDSyncNow, "Sync Now")
+	appendMenuItem(hMenu, mfString, menuIDTogglePause, pauseLabel)
 	appendMenuItem(hMenu, mfString, menuIDBackupNow, "Take Backup Now")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDQuit, "Quit")
@@ -389,6 +397,10 @@ func trayWndProc(hwndRaw uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 			case menuIDSyncNow:
 				if ctrl.cb.OnSyncNow != nil {
 					go ctrl.cb.OnSyncNow()
+				}
+			case menuIDTogglePause:
+				if ctrl.cb.OnTogglePause != nil {
+					go ctrl.cb.OnTogglePause()
 				}
 			case menuIDBackupNow:
 				if ctrl.cb.OnBackupNow != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	fn      func(ctx context.Context, tx *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -121,6 +123,54 @@ CREATE TABLE IF NOT EXISTS diagnostic_logs (
 CREATE INDEX IF NOT EXISTS idx_diag_logs_created ON diagnostic_logs(id DESC);
 `,
 	},
+	{
+		version: 2,
+		name:    "add_company_source_port_and_label",
+		fn: func(ctx context.Context, tx *sql.Tx) error {
+			if err := ensureColumn(ctx, tx, "company_states", "source_port", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+			if err := ensureColumn(ctx, tx, "company_states", "source_label", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+			return nil
+		},
+	},
+}
+
+func ensureColumn(ctx context.Context, tx *sql.Tx, table, column, columnDef string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return fmt.Errorf("store: inspect table %s: %w", table, err)
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan table_info(%s): %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			exists = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	stmt := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s;`, table, column, columnDef)
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		return fmt.Errorf("store: alter %s add %s: %w", table, column, err)
+	}
+	return nil
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {
@@ -147,9 +197,17 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if err != nil {
 			return fmt.Errorf("store: begin migration %d: %w", m.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("store: exec migration %d (%s): %w", m.version, m.name, err)
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("store: exec migration %d (%s): %w", m.version, m.name, err)
+			}
+		}
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("store: run migration %d (%s): %w", m.version, m.name, err)
+			}
 		}
 		if _, err := tx.ExecContext(
 			ctx,

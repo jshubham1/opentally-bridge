@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,5 +286,34 @@ func TestClientStartupProbePortCollisionGroupCompanyAndAsymmetricRetries(t *test
 	}
 	if got := len(mock.Requests()); got != 1 {
 		t.Fatalf("expected strictly 1 attempt on ResponseBodyFailed, got %d", got)
+	}
+}
+
+func TestClientDisablesKeepAlivesOnLoopbackTransport(t *testing.T) {
+	var gotConnClose atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Close || strings.EqualFold(r.Header.Get("Connection"), "close") {
+			gotConnClose.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("TallyPrime Server is Running"))
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	parts := strings.Split(addr, ":")
+	port, _ := strconv.Atoi(parts[1])
+
+	cfg := tally.DefaultClientConfig()
+	cfg.Host = parts[0]
+	cfg.Port = port
+	cfg.Gate = tally.NewTallyGate(tally.GateConfig{MinSpacing: 0})
+	client := tally.NewClient(cfg)
+
+	if _, err := client.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+	if !gotConnClose.Load() {
+		t.Fatalf("expected tally.Client default transport to set DisableKeepAlives=true (Connection: close)")
 	}
 }

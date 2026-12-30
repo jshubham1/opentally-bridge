@@ -32,11 +32,84 @@ func TestAgentConfigDefaultsAndSaveLoad(t *testing.T) {
 	if loaded.TallyHost != DefaultTallyHost || loaded.TallyPort != DefaultTallyPort {
 		t.Fatalf("unexpected tally host/port: %s:%d", loaded.TallyHost, loaded.TallyPort)
 	}
-	if loaded.MinRequestSpacingMs != 500 {
-		t.Fatalf("expected 500ms default spacing, got %d", loaded.MinRequestSpacingMs)
+	if loaded.AgentID != 42 || AgentVersion != "1.0.3" {
+		t.Fatalf("unexpected agent_id=%d version=%s", loaded.AgentID, AgentVersion)
+	}
+	if loaded.PollIntervalSeconds != 60 {
+		t.Fatalf("expected 60s default poll interval, got %d", loaded.PollIntervalSeconds)
+	}
+	if loaded.MinRequestSpacingMs != 800 {
+		t.Fatalf("expected 800ms default spacing, got %d", loaded.MinRequestSpacingMs)
+	}
+	if loaded.GentleBackfillPauseMs != 1500 {
+		t.Fatalf("expected 1500ms default backfill pause, got %d", loaded.GentleBackfillPauseMs)
+	}
+	if loaded.MaxChunkRows != 200 {
+		t.Fatalf("expected 200 default max_chunk_rows, got %d", loaded.MaxChunkRows)
+	}
+	if loaded.BootGraceSeconds != 15 {
+		t.Fatalf("expected 15s default boot_grace_seconds, got %d", loaded.BootGraceSeconds)
 	}
 	if loaded.CompanyFolderOverrides["abc"] != "/data/100001" {
 		t.Fatalf("expected override preserved, got %#v", loaded.CompanyFolderOverrides)
+	}
+}
+
+func TestEffectiveTallyInstancesDuplicateValidationAndExcludedCompanies(t *testing.T) {
+	// 1. Legacy fallback when TallyInstances is empty.
+	cfg := DefaultAgentConfig()
+	cfg.TallyHost = "127.0.0.1"
+	cfg.TallyPort = 9000
+	eff := cfg.EffectiveTallyInstances()
+	if len(eff) != 1 || eff[0].Label != "Primary Tally" || eff[0].Port != 9000 || !eff[0].Enabled {
+		t.Fatalf("unexpected legacy EffectiveTallyInstances: %+v", eff)
+	}
+
+	// 2. Multi-port Dual-Tally 9000 + 9001 with one disabled entry.
+	cfg.TallyInstances = []TallyInstanceConfig{
+		{Label: "Pakka Tally", Host: "127.0.0.1", Port: 9000, Enabled: true},
+		{Label: "Kaccha Tally", Host: "127.0.0.1", Port: 9001, Enabled: true},
+		{Label: "Disabled Duplicate", Host: "127.0.0.1", Port: 9001, Enabled: false},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid dual-Tally config, got %v", err)
+	}
+	eff = cfg.EffectiveTallyInstances()
+	if len(eff) != 2 || eff[0].Port != 9000 || eff[1].Port != 9001 {
+		t.Fatalf("expected 2 enabled instances [9000, 9001], got %+v", eff)
+	}
+
+	// 3. Duplicate enabled host:port MUST be rejected.
+	dupCfg := DefaultAgentConfig()
+	dupCfg.TallyInstances = []TallyInstanceConfig{
+		{Label: "A", Host: "127.0.0.1", Port: 9000, Enabled: true},
+		{Label: "B", Host: "127.0.0.1", Port: 9000, Enabled: true},
+	}
+	if err := dupCfg.Validate(); err == nil {
+		t.Fatalf("expected duplicate enabled host:port validation error")
+	}
+
+	// 4. BootGraceSeconds=0 is allowed; negative rejected.
+	cfg.BootGraceSeconds = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected BootGraceSeconds=0 valid, got %v", err)
+	}
+	cfg.BootGraceSeconds = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected negative BootGraceSeconds rejected")
+	}
+
+	// 5. ExcludedCompanies matching by identity_hash or company_guid.
+	cfg.BootGraceSeconds = 15
+	cfg.ExcludedCompanies = []string{"  Hash-ABC  ", "GUID-XYZ", "hash-abc"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid ExcludedCompanies, got %v", err)
+	}
+	if len(cfg.ExcludedCompanies) != 2 {
+		t.Fatalf("expected deduplicated ExcludedCompanies len=2, got %v", cfg.ExcludedCompanies)
+	}
+	if !cfg.IsCompanyExcluded("hash-abc", "") || !cfg.IsCompanyExcluded("", "guid-xyz") || cfg.IsCompanyExcluded("other", "other-guid") {
+		t.Fatalf("unexpected IsCompanyExcluded behavior")
 	}
 }
 

@@ -25,7 +25,14 @@
         <h1>4-Point Live Self-Diagnosis</h1>
         <p class="muted">Loopback-only console (127.0.0.1) &middot; Host/Origin &amp; CSRF protected &middot; {{if .Paired}}Paired (Agent #{{.AgentID}}){{else}}Not Paired Yet{{end}}</p>
       </div>
-      <span class="pill {{.Diagnostics.OverallStatus}}">{{.Diagnostics.OverallStatus}}</span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {{if .Paused}}
+        <span id="pause-pill" class="pill warn">Paused until {{.PausedUntilLocal}}</span>
+        {{else}}
+        <span id="pause-pill" class="pill ok">Sync Active</span>
+        {{end}}
+        <span class="pill {{.Diagnostics.OverallStatus}}">{{.Diagnostics.OverallStatus}}</span>
+      </div>
     </div>
     <div class="grid-2" style="margin-top:12px;">
       {{range .Diagnostics.Checks}}
@@ -41,6 +48,11 @@
     </div>
     <div class="row">
       <button type="button" onclick="callAction('/api/sync')">Sync Now</button>
+      {{if .Paused}}
+      <button id="pause-toggle-btn" type="button" onclick="resumeSync()">Resume Sync Now</button>
+      {{else}}
+      <button id="pause-toggle-btn" type="button" class="warn-btn" onclick="pauseSync(60)">Pause Sync (1 Hour)</button>
+      {{end}}
       <button type="button" class="secondary" onclick="callAction('/api/reconcile')">Reconcile Now</button>
       <button type="button" class="secondary" onclick="callAction('/api/backup')">Take Encrypted Backup Now</button>
       <a class="btn secondary" href="/api/diagnostics/bundle">Export PII-Redacted Diagnostic Bundle</a>
@@ -48,21 +60,51 @@
     <pre id="action-out" class="output"></pre>
   </section>
 
+  {{if .Diagnostics.Instances}}
   <section class="card">
-    <h2>Power Configuration (Tally Port, Cadence &amp; Data Folder Override)</h2>
+    <h2>Live Tally Instances (Multi-Port Status)</h2>
+    <div class="grid-2">
+      {{range .Diagnostics.Instances}}
+      <div class="check">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong>{{.Label}} <span class="badge-port">{{.Host}}:{{.Port}}</span></strong>
+          <span class="pill {{.Status}}">{{.Status}}</span>
+        </div>
+        <p class="muted" style="margin:6px 0 0;">{{.Detail}}</p>
+        {{if .TallyAppName}}
+        <p class="muted" style="margin:4px 0 0;">{{.TallyAppName}} {{.TallyVersion}} ({{.TallyEdition}})</p>
+        {{end}}
+        {{if .Guide}}<div class="guide">{{.Guide}}</div>{{end}}
+      </div>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <section class="card">
+    <h2>Dual-Tally Ports &amp; Performance Configuration</h2>
+    <div class="notice">
+      <strong>2-Step Dual-Tally Setup Guide (Simultaneous Pakka + Kaccha):</strong><br>
+      1. <strong>Tally 1 (Port 9000):</strong> Press <code>F1</code> &rarr; Settings &rarr; Connectivity &rarr; Client/Server Configuration &rarr; set Port to <code>9000</code>.<br>
+      2. <strong>Tally 2 (Port 9001):</strong> Open your second Tally window &rarr; press <code>F1</code> &rarr; Settings &rarr; Connectivity &rarr; Client/Server Configuration &rarr; set Port to <code>9001</code>.
+    </div>
+
     <form id="cfg-form" onsubmit="saveConfig(event)">
+      <label>Configured Tally XML Ports</label>
+      <div id="instances-list"></div>
+      <div class="row" style="margin-top:8px;margin-bottom:14px;">
+        <button type="button" class="secondary" onclick="addSecondTallyPreset()">+ Add Second Tally (Port 9001 — Kaccha)</button>
+        <button type="button" class="secondary" onclick="addCustomTallyRow()">+ Add Custom Port</button>
+      </div>
+
       <div class="grid-2">
         <div>
-          <label for="tally_host">Tally Host (IPv4 Loopback)</label>
-          <input id="tally_host" name="tally_host" type="text" value="{{.Config.TallyHost}}" required>
-        </div>
-        <div>
-          <label for="tally_port">Tally XML Port</label>
-          <input id="tally_port" name="tally_port" type="number" min="1" max="65535" value="{{.Config.TallyPort}}" required>
-        </div>
-        <div>
-          <label for="poll_interval_seconds">Sync Poll Interval (seconds)</label>
+          <label for="poll_interval_seconds">Sync Poll Interval (seconds, default 60s)</label>
           <input id="poll_interval_seconds" name="poll_interval_seconds" type="number" min="5" value="{{.Config.PollIntervalSeconds}}" required>
+        </div>
+        <div>
+          <label for="boot_grace_seconds">Tally Boot Grace Delay (seconds, default 15s; 0 = off)</label>
+          <input id="boot_grace_seconds" name="boot_grace_seconds" type="number" min="0" value="{{.Config.BootGraceSeconds}}" required>
         </div>
         <div>
           <label for="company_identity_hash">Target Company for Folder Override</label>
@@ -86,30 +128,115 @@
     <pre id="cfg-out" class="output"></pre>
   </section>
 
-  {{if .Companies}}
+  {{if .DashboardCompanies}}
   <section class="card">
-    <h2>Synced Tally Companies</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div>
+        <h2 style="margin:0;">Discovered &amp; Synced Tally Companies</h2>
+        <p class="muted" style="margin:2px 0 0;">Uncheck any company to pause syncing it locally without closing it in Tally.</p>
+      </div>
+      <button type="button" onclick="saveExcludedCompanies()">Save Company Sync Selection</button>
+    </div>
     <table>
       <thead>
-        <tr><th>Company #</th><th>Name</th><th>AltMstId</th><th>AltVchId</th><th>Last Synced</th></tr>
+        <tr>
+          <th>Sync Enabled</th>
+          <th>Company #</th>
+          <th>Name</th>
+          <th>Tally Port</th>
+          <th>AltMstId</th>
+          <th>AltVchId</th>
+          <th>Last Synced</th>
+        </tr>
       </thead>
       <tbody>
-        {{range .Companies}}
+        {{range .DashboardCompanies}}
         <tr>
+          <td>
+            <label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-weight:500;">
+              <input type="checkbox" class="company-sync-toggle" data-id="{{if .IdentityHash}}{{.IdentityHash}}{{else}}{{.CompanyGUID}}{{end}}" {{if .SyncEnabled}}checked{{end}}>
+              <span>{{if .SyncEnabled}}Enabled{{else}}Paused Locally{{end}}</span>
+            </label>
+          </td>
           <td>{{.CompanyNumber}}</td>
-          <td>{{.CompanyName}}</td>
+          <td>{{.CompanyName}} {{if .LiveOnline}}<span class="pill ok" style="margin-left:4px;">Live</span>{{end}}</td>
+          <td>{{if .SourcePort}}<span class="badge-port">Port {{.SourcePort}}{{if .SourceLabel}} ({{.SourceLabel}}){{end}}</span>{{else}}—{{end}}</td>
           <td>{{.LastMasterAlterID}}</td>
           <td>{{.LastVoucherAlterID}}</td>
-          <td>{{.LastSyncedAt}}</td>
+          <td>{{if .LastSyncedAt}}{{.LastSyncedAt}}{{else}}Not synced yet{{end}}</td>
         </tr>
         {{end}}
       </tbody>
     </table>
+    <pre id="company-out" class="output"></pre>
   </section>
   {{end}}
 </main>
 <script>
 const csrf = document.querySelector('meta[name="csrf-token"]').content;
+let tallyInstances = {{.TallyInstancesJSON}};
+if (!Array.isArray(tallyInstances) || tallyInstances.length === 0) {
+  tallyInstances = [{ label: 'Primary Tally', host: '{{.Config.TallyHost}}', port: {{.Config.TallyPort}}, enabled: true }];
+}
+
+function renderInstances() {
+  const wrap = document.getElementById('instances-list');
+  wrap.innerHTML = '';
+  tallyInstances.forEach((inst, idx) => {
+    const row = document.createElement('div');
+    row.className = 'inst-row';
+    row.innerHTML = `
+      <input type="text" placeholder="Label (e.g. Pakka / Kaccha)" value="${escapeAttr(inst.label || '')}" oninput="tallyInstances[${idx}].label = this.value" required>
+      <input type="text" placeholder="127.0.0.1" value="${escapeAttr(inst.host || '127.0.0.1')}" oninput="tallyInstances[${idx}].host = this.value" required>
+      <input type="number" min="1" max="65535" value="${Number(inst.port) || 9000}" oninput="tallyInstances[${idx}].port = Number(this.value)" required>
+      <label style="display:inline-flex;align-items:center;gap:5px;margin:0;white-space:nowrap;">
+        <input type="checkbox" ${inst.enabled ? 'checked' : ''} onchange="tallyInstances[${idx}].enabled = this.checked"> Enabled
+      </label>
+      <button type="button" class="danger-btn" onclick="removeInstance(${idx})" ${tallyInstances.length <= 1 ? 'disabled style="opacity:0.4;cursor:not-allowed;"' : ''}>Remove</button>
+    `;
+    wrap.appendChild(row);
+  });
+}
+
+function escapeAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function addSecondTallyPreset() {
+  const exists9001 = tallyInstances.some(i => Number(i.port) === 9001);
+  if (!exists9001) {
+    if (tallyInstances.length === 1 && tallyInstances[0].label === 'Primary Tally' && Number(tallyInstances[0].port) === 9000) {
+      tallyInstances[0].label = 'Pakka Tally';
+    }
+    tallyInstances.push({ label: 'Kaccha Tally', host: '127.0.0.1', port: 9001, enabled: true });
+    renderInstances();
+  }
+}
+
+function addCustomTallyRow() {
+  let nextPort = 9001;
+  while (tallyInstances.some(i => Number(i.port) === nextPort)) { nextPort++; }
+  tallyInstances.push({ label: 'Tally ' + (tallyInstances.length + 1), host: '127.0.0.1', port: nextPort, enabled: true });
+  renderInstances();
+}
+
+function removeInstance(idx) {
+  if (tallyInstances.length <= 1) return;
+  tallyInstances.splice(idx, 1);
+  renderInstances();
+}
+
+function collectExcludedCompanies() {
+  const excluded = [];
+  document.querySelectorAll('.company-sync-toggle').forEach(cb => {
+    const id = cb.getAttribute('data-id');
+    if (id && !cb.checked) {
+      excluded.push(id);
+    }
+  });
+  return excluded;
+}
+
 async function callAction(url) {
   const out = document.getElementById('action-out');
   out.style.display = 'block';
@@ -119,20 +246,83 @@ async function callAction(url) {
     out.textContent = JSON.stringify(await resp.json(), null, 2);
   } catch (e) { out.textContent = String(e); }
 }
+
+async function pauseSync(minutes) {
+  const out = document.getElementById('action-out');
+  out.style.display = 'block';
+  out.textContent = 'Pausing sync for ' + minutes + ' minutes...';
+  try {
+    const resp = await fetch('/api/pause', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+      body: JSON.stringify({ minutes })
+    });
+    const data = await resp.json();
+    out.textContent = JSON.stringify(data, null, 2);
+    if (resp.ok) {
+      setTimeout(() => window.location.reload(), 400);
+    }
+  } catch (e) { out.textContent = String(e); }
+}
+
+async function resumeSync() {
+  const out = document.getElementById('action-out');
+  out.style.display = 'block';
+  out.textContent = 'Resuming sync...';
+  try {
+    const resp = await fetch('/api/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+      body: '{}'
+    });
+    const data = await resp.json();
+    out.textContent = JSON.stringify(data, null, 2);
+    if (resp.ok) {
+      setTimeout(() => window.location.reload(), 400);
+    }
+  } catch (e) { out.textContent = String(e); }
+}
+
 async function saveConfig(ev) {
   ev.preventDefault();
   const out = document.getElementById('cfg-out');
   out.style.display = 'block';
+  const enabledFirst = tallyInstances.find(i => i.enabled) || tallyInstances[0];
   const payload = {
-    tally_host: document.getElementById('tally_host').value,
-    tally_port: Number(document.getElementById('tally_port').value),
+    tally_host: enabledFirst ? enabledFirst.host : '127.0.0.1',
+    tally_port: enabledFirst ? Number(enabledFirst.port) : 9000,
+    tally_instances: tallyInstances.map(i => ({
+      label: String(i.label || '').trim(),
+      host: String(i.host || '127.0.0.1').trim(),
+      port: Number(i.port),
+      enabled: Boolean(i.enabled)
+    })),
     poll_interval_seconds: Number(document.getElementById('poll_interval_seconds').value),
+    boot_grace_seconds: Number(document.getElementById('boot_grace_seconds').value),
     company_identity_hash: document.getElementById('company_identity_hash').value,
     folder_override: document.getElementById('folder_override').value
   };
+  if (document.querySelectorAll('.company-sync-toggle').length > 0) {
+    payload.excluded_companies = collectExcludedCompanies();
+  }
   const resp = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(payload) });
   out.textContent = JSON.stringify(await resp.json(), null, 2);
+  if (resp.ok) {
+    setTimeout(() => window.location.reload(), 500);
+  }
 }
+
+async function saveExcludedCompanies() {
+  const out = document.getElementById('company-out');
+  out.style.display = 'block';
+  const payload = { excluded_companies: collectExcludedCompanies() };
+  const resp = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(payload) });
+  out.textContent = JSON.stringify(await resp.json(), null, 2);
+  if (resp.ok) {
+    setTimeout(() => window.location.reload(), 400);
+  }
+}
+
 async function verifyFolder() {
   const out = document.getElementById('cfg-out');
   out.style.display = 'block';
@@ -140,6 +330,8 @@ async function verifyFolder() {
   const resp = await fetch('/api/verify-folder', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify({ folder }) });
   out.textContent = JSON.stringify(await resp.json(), null, 2);
 }
+
+renderInstances();
 </script>
 </body>
 </html>

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -198,5 +199,65 @@ func TestDiagnosticRingBufferAndPIIRedaction(t *testing.T) {
 	}
 	if logs[0].Meta["party_name"] != "[REDACTED]" || logs[0].Meta["token"] != "[REDACTED]" || logs[0].Meta["company_id"] != "11" {
 		t.Fatalf("unexpected redacted meta: %+v", logs[0].Meta)
+	}
+}
+
+func TestStoreMigrationV1ToV2SourcePortAndLabel(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+
+	// Seed a legacy v1 SQLite schema without source_port / source_label columns.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, name, applied_at) VALUES (1, 'initial_opentally_bridge_schema', '2026-12-29T00:00:00Z');
+		CREATE TABLE company_states (
+			identity_hash TEXT PRIMARY KEY, tally_company_id INTEGER NOT NULL DEFAULT 0, company_guid TEXT NOT NULL,
+			company_number TEXT NOT NULL DEFAULT '', company_name TEXT NOT NULL, formal_name TEXT NOT NULL DEFAULT '',
+			gstin TEXT NOT NULL DEFAULT '', state_name TEXT NOT NULL DEFAULT '', books_from TEXT NOT NULL,
+			starting_from TEXT NOT NULL DEFAULT '', ending_at TEXT NOT NULL DEFAULT '', last_voucher_date TEXT NOT NULL DEFAULT '',
+			min_writable_date TEXT NOT NULL DEFAULT '', is_sandbox INTEGER NOT NULL DEFAULT 0, is_edit_log_enabled INTEGER NOT NULL DEFAULT 0,
+			last_master_alter_id INTEGER NOT NULL DEFAULT 0, last_voucher_alter_id INTEGER NOT NULL DEFAULT 0,
+			last_synced_at TEXT NOT NULL DEFAULT '', last_reconciled_at TEXT NOT NULL DEFAULT '',
+			last_report_sync_at TEXT NOT NULL DEFAULT '', voucher_numbering_json TEXT NOT NULL DEFAULT '[]',
+			folder_override TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+		);
+		INSERT INTO company_states(identity_hash, tally_company_id, company_guid, company_number, company_name, books_from, updated_at)
+		VALUES ('legacy-hash', 5, 'legacy-guid', '100001', 'Legacy Co', '20260401', '2026-12-29T00:00:00Z');
+	`); err != nil {
+		t.Fatalf("seed v1 db failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with store.Open -> migration 2 must upgrade cleanly without losing existing rows.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open(v1 db) failed: %v", err)
+	}
+	defer st.Close()
+
+	legacy, err := st.GetCompanyState(ctx, "legacy-hash")
+	if err != nil {
+		t.Fatalf("GetCompanyState(legacy) failed: %v", err)
+	}
+	if legacy.SourcePort != 0 || legacy.SourceLabel != "" || legacy.CompanyName != "Legacy Co" {
+		t.Fatalf("unexpected migrated legacy row: %+v", legacy)
+	}
+
+	// Upsert with source_port=9001 & source_label="Kaccha Tally" and verify persistence.
+	legacy.SourcePort = 9001
+	legacy.SourceLabel = "Kaccha Tally"
+	if err := st.UpsertCompanyState(ctx, legacy); err != nil {
+		t.Fatalf("UpsertCompanyState failed: %v", err)
+	}
+	got, err := st.GetCompanyStateByGUID(ctx, "legacy-guid")
+	if err != nil {
+		t.Fatalf("GetCompanyStateByGUID failed: %v", err)
+	}
+	if got.SourcePort != 9001 || got.SourceLabel != "Kaccha Tally" {
+		t.Fatalf("expected source_port=9001 source_label=Kaccha Tally, got %+v", got)
 	}
 }

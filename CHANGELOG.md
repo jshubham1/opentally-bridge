@@ -4,6 +4,19 @@ All notable changes to **OpenTally Bridge** (`opentally-bridge`) are documented 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-30
+
+### Added
+
+- **Dual-Tally Option B (Multi-Port Simultaneous Sync):** Added `tally_instances` multi-port configuration (`EffectiveTallyInstances()` backward-compatible with legacy `tally_host`/`tally_port`), `excluded_companies` local per-company sync toggle, idempotent SQLite `company_states` migration for `source_port` and `source_label`, cloud register/heartbeat source-port metadata, graceful partial-availability polling when one Tally instance is closed while another is open, strict port-isolated outbox/reconcile/backup routing, and Local UI Dual-Tally management with a 1-click `+ Add Second Tally (Port 9001 — Kaccha)` preset and 2-line F1 setup guide.
+- **Windows Single-Instance Lock:** Added Win32 `CreateMutexW("Local\\OpenTallyBridgeSingleton")` enforcement in daemon/tray mode so accidental duplicate launches open `http://127.0.0.1:<local_ui_port>` in the default browser and exit `0` cleanly instead of double-polling Tally.
+- **1-Click Pause Sync (1 Hour) / Resume Sync Now:** Added `PauseFor`, `ResumeSync`, and `PausedUntil` wired to both the Windows system tray menu and Local UI (`POST /api/pause`, `POST /api/resume`) so busy billing hours can suspend Tally polling with zero XML traffic.
+- **15-Second Tally Boot Grace & Session-Cached `StartupProbe`:** Added `boot_grace_seconds` (default `15s`) on `offline -> online` transitions so TallyPrime / Tally.ERP 9 spawns and loads companies at 100% native speed, plus 15-minute per-port `StartupProbe` caching invalidated automatically on transport error.
+
+### Changed
+
+- **Zero-Lag Tally Transport & 94% Lighter Idle Polling:** Reused a single persistent `tally.Client` + `TallyGate` per `host:port` across `pollLoop`, Local UI, outbox, reconcile, and backup; enabled `DisableKeepAlives: true` on loopback HTTP transport so every short Tally XML socket closes immediately; updated gentle defaults (`PollIntervalSeconds=60`, `MinRequestSpacingMs=800`, `GentleBackfillPauseMs=1500`, `MaxChunkRows=200`, `DefaultFollowUpDelay=30s`); and added an idle fast-path in `SyncCompanyCycle` that skips redundant `RegisterCompany` and opening/closing `fetchExtent` calls when `AltMstId` and `AltVchId` have not changed.
+
 ## [1.0.2] - 2026-12-29
 
 ### Changed

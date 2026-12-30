@@ -31,22 +31,26 @@ var webFS embed.FS
 
 // Dependencies injects runtime callbacks and stores into the guarded local UI server.
 type Dependencies struct {
-	Port            int
-	GetConfig       func() config.AgentConfig
-	SaveConfig      func(cfg config.AgentConfig) error
-	GetCredentials  func() (config.Credentials, error)
-	SaveCredentials func(creds config.Credentials) error
-	Store           *store.Store
-	TallyClient     func() *tally.Client
-	CloudClient     func() *cloud.Client
-	PairAction      func(ctx context.Context, serverURL, pairingCode, agentName string) (*cloud.PairResponse, error)
-	TriggerSync     func(ctx context.Context) (any, error)
-	TriggerReconcile func(ctx context.Context) (any, error)
-	TriggerBackup   func(ctx context.Context, companyGUID, folderOverride, recoveryKey string) (*backup.RunResult, error)
-	RestoreLocal    func(ctx context.Context, opts backup.RestoreOptions) (*backup.RestoreResult, error)
-	RestoreCloud    func(ctx context.Context, backupUUID, recoveryKey, destRoot string) (*backup.RestoreResult, error)
-	AltPorts        []int
-	CloudPingClient *http.Client
+	Port               int
+	GetConfig          func() config.AgentConfig
+	SaveConfig         func(cfg config.AgentConfig) error
+	GetCredentials     func() (config.Credentials, error)
+	SaveCredentials    func(creds config.Credentials) error
+	Store              *store.Store
+	TallyClient        func() *tally.Client
+	TallyClientForPort func(host string, port int) *tally.Client
+	CloudClient        func() *cloud.Client
+	PairAction         func(ctx context.Context, serverURL, pairingCode, agentName string) (*cloud.PairResponse, error)
+	TriggerSync        func(ctx context.Context) (any, error)
+	TriggerReconcile   func(ctx context.Context) (any, error)
+	TriggerBackup      func(ctx context.Context, companyGUID, folderOverride, recoveryKey string) (*backup.RunResult, error)
+	PauseSync          func(d time.Duration) time.Time
+	ResumeSync         func()
+	PausedUntil        func() time.Time
+	RestoreLocal       func(ctx context.Context, opts backup.RestoreOptions) (*backup.RestoreResult, error)
+	RestoreCloud       func(ctx context.Context, backupUUID, recoveryKey, destRoot string) (*backup.RestoreResult, error)
+	AltPorts           []int
+	CloudPingClient    *http.Client
 }
 
 // Server serves the embed.FS Guarded Local Setup & Power UI strictly on 127.0.0.1:<port>
@@ -103,6 +107,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 	mux.HandleFunc("POST /api/config", s.handleAPISaveConfig)
 	mux.HandleFunc("POST /api/verify-folder", s.handleAPIVerifyFolder)
 	mux.HandleFunc("POST /api/sync", s.handleAPISync)
+	mux.HandleFunc("POST /api/pause", s.handleAPIPause)
+	mux.HandleFunc("POST /api/resume", s.handleAPIResume)
 	mux.HandleFunc("POST /api/reconcile", s.handleAPIReconcile)
 	mux.HandleFunc("POST /api/backup", s.handleAPIBackup)
 	mux.HandleFunc("POST /api/restore", s.handleAPIRestore)
@@ -247,6 +253,22 @@ func (s *Server) handleStyleCSS(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+// DashboardCompany merges live discovered Tally companies and persisted SQLite state
+// for display with per-company port badges and local sync toggles.
+type DashboardCompany struct {
+	IdentityHash       string
+	CompanyGUID        string
+	CompanyNumber      string
+	CompanyName        string
+	SourcePort         int
+	SourceLabel        string
+	LastMasterAlterID  int64
+	LastVoucherAlterID int64
+	LastSyncedAt       string
+	LiveOnline         bool
+	SyncEnabled        bool
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -264,18 +286,121 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		backups, _ = s.deps.Store.ListBackupJobs(r.Context(), 10)
 	}
 
+	merged := buildDashboardCompanies(cfg, diag.LoadedCompanies, companies)
+	instances := cfg.TallyInstances
+	if len(instances) == 0 {
+		instances = cfg.EffectiveTallyInstances()
+	}
+	instancesJSON, _ := json.Marshal(instances)
+
+	until := s.pausedUntil()
+	paused := !until.IsZero()
+	pausedUntilLocal := ""
+	pausedUntilISO := ""
+	if paused {
+		pausedUntilLocal = until.Local().Format("15:04")
+		pausedUntilISO = until.UTC().Format(time.RFC3339)
+	}
+
 	data := map[string]any{
 		"CSRFToken":              s.csrfToken,
 		"Version":                config.AgentVersion,
 		"Config":                 cfg,
+		"TallyInstances":         instances,
+		"TallyInstancesJSON":     template.JS(instancesJSON),
 		"Paired":                 paired,
 		"AgentID":                creds.AgentID,
+		"Paused":                 paused,
+		"PausedUntilLocal":       pausedUntilLocal,
+		"PausedUntilISO":         pausedUntilISO,
 		"RecoveryKeyFingerprint": creds.RecoveryKeyFingerprint,
 		"Diagnostics":            diag,
 		"Companies":              companies,
+		"DashboardCompanies":     merged,
 		"Backups":                backups,
 	}
 	s.renderHTML(w, "dashboard.html", data)
+}
+
+func buildDashboardCompanies(cfg config.AgentConfig, live []CompanyDiagnosticSummary, stored []store.CompanyState) []DashboardCompany {
+	byHash := make(map[string]*DashboardCompany, len(live)+len(stored))
+	order := make([]string, 0, len(live)+len(stored))
+
+	for _, st := range stored {
+		key := st.IdentityHash
+		if key == "" {
+			key = st.CompanyGUID
+		}
+		if key == "" {
+			continue
+		}
+		row := &DashboardCompany{
+			IdentityHash:       st.IdentityHash,
+			CompanyGUID:        st.CompanyGUID,
+			CompanyNumber:      st.CompanyNumber,
+			CompanyName:        st.CompanyName,
+			SourcePort:         st.SourcePort,
+			SourceLabel:        st.SourceLabel,
+			LastMasterAlterID:  st.LastMasterAlterID,
+			LastVoucherAlterID: st.LastVoucherAlterID,
+			LastSyncedAt:       st.LastSyncedAt,
+			SyncEnabled:        !cfg.IsCompanyExcluded(st.IdentityHash, st.CompanyGUID),
+		}
+		byHash[key] = row
+		order = append(order, key)
+	}
+
+	for _, lv := range live {
+		key := lv.IdentityHash
+		if key == "" {
+			key = lv.CompanyGUID
+		}
+		if key == "" {
+			key = fmt.Sprintf("port-%d-%s", lv.SourcePort, lv.CompanyNumber)
+		}
+		if existing, ok := byHash[key]; ok {
+			existing.LiveOnline = true
+			if lv.SourcePort > 0 {
+				existing.SourcePort = lv.SourcePort
+			}
+			if lv.SourceLabel != "" {
+				existing.SourceLabel = lv.SourceLabel
+			}
+			if existing.CompanyName == "" {
+				existing.CompanyName = lv.Name
+			}
+			if existing.CompanyNumber == "" {
+				existing.CompanyNumber = lv.CompanyNumber
+			}
+			if lv.AltMstID > existing.LastMasterAlterID && existing.LastMasterAlterID == 0 {
+				existing.LastMasterAlterID = lv.AltMstID
+			}
+			if lv.AltVchID > existing.LastVoucherAlterID && existing.LastVoucherAlterID == 0 {
+				existing.LastVoucherAlterID = lv.AltVchID
+			}
+			continue
+		}
+		row := &DashboardCompany{
+			IdentityHash:       lv.IdentityHash,
+			CompanyGUID:        lv.CompanyGUID,
+			CompanyNumber:      lv.CompanyNumber,
+			CompanyName:        lv.Name,
+			SourcePort:         lv.SourcePort,
+			SourceLabel:        lv.SourceLabel,
+			LastMasterAlterID:  lv.AltMstID,
+			LastVoucherAlterID: lv.AltVchID,
+			LiveOnline:         true,
+			SyncEnabled:        !cfg.IsCompanyExcluded(lv.IdentityHash, lv.CompanyGUID),
+		}
+		byHash[key] = row
+		order = append(order, key)
+	}
+
+	out := make([]DashboardCompany, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byHash[k])
+	}
+	return out
 }
 
 // handlePairPage renders GET /pair?server=...&code=V7KM-4Q9P pre-filling form fields.
@@ -467,13 +592,20 @@ func (s *Server) handleAPIGetConfig(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store != nil {
 		companies, _ = s.deps.Store.ListCompanyStates(r.Context())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	until := s.pausedUntil()
+	resp := map[string]any{
 		"config":                   cfg,
 		"paired":                   paired,
 		"agent_id":                 creds.AgentID,
+		"paused":                   !until.IsZero(),
 		"recovery_key_fingerprint": creds.RecoveryKeyFingerprint,
 		"companies":                companies,
-	})
+	}
+	if !until.IsZero() {
+		resp["paused_until"] = until.UTC().Format(time.RFC3339)
+		resp["paused_until_local"] = until.Local().Format("15:04")
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAPIPair(w http.ResponseWriter, r *http.Request) {
@@ -540,17 +672,25 @@ func (s *Server) handleAPISaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload struct {
-		TallyHost              string            `json:"tally_host"`
-		TallyPort              int               `json:"tally_port"`
-		PollIntervalSeconds    int               `json:"poll_interval_seconds"`
-		CompanyFolderOverrides map[string]string `json:"company_folder_overrides"`
-		CompanyIdentityHash    string            `json:"company_identity_hash"`
-		FolderOverride         string            `json:"folder_override"`
+		TallyHost              string                        `json:"tally_host"`
+		TallyPort              int                           `json:"tally_port"`
+		PollIntervalSeconds    int                           `json:"poll_interval_seconds"`
+		BootGraceSeconds       *int                          `json:"boot_grace_seconds"`
+		TallyInstances         *[]config.TallyInstanceConfig `json:"tally_instances"`
+		ExcludedCompanies      *[]string                     `json:"excluded_companies"`
+		CompanyFolderOverrides map[string]string             `json:"company_folder_overrides"`
+		CompanyIdentityHash    string                        `json:"company_identity_hash"`
+		FolderOverride         string                        `json:"folder_override"`
 	}
 	if err := decodeRequestBodyOrForm(r, &payload, func(form url.Values) {
 		payload.TallyHost = form.Get("tally_host")
 		payload.TallyPort, _ = strconv.Atoi(form.Get("tally_port"))
 		payload.PollIntervalSeconds, _ = strconv.Atoi(form.Get("poll_interval_seconds"))
+		if rawGrace := strings.TrimSpace(form.Get("boot_grace_seconds")); rawGrace != "" {
+			if g, err := strconv.Atoi(rawGrace); err == nil {
+				payload.BootGraceSeconds = &g
+			}
+		}
 		payload.CompanyIdentityHash = form.Get("company_identity_hash")
 		payload.FolderOverride = form.Get("folder_override")
 	}); err != nil {
@@ -567,6 +707,27 @@ func (s *Server) handleAPISaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.PollIntervalSeconds > 0 {
 		cfg.PollIntervalSeconds = payload.PollIntervalSeconds
+	}
+	if payload.BootGraceSeconds != nil {
+		cfg.BootGraceSeconds = *payload.BootGraceSeconds
+	}
+	if payload.TallyInstances != nil {
+		cfg.TallyInstances = append([]config.TallyInstanceConfig(nil), (*payload.TallyInstances)...)
+		for _, inst := range cfg.TallyInstances {
+			if inst.Enabled && inst.Port > 0 {
+				if strings.TrimSpace(inst.Host) != "" {
+					cfg.TallyHost = strings.TrimSpace(inst.Host)
+				}
+				cfg.TallyPort = inst.Port
+				break
+			}
+		}
+	} else if len(cfg.TallyInstances) == 1 && (strings.TrimSpace(payload.TallyHost) != "" || payload.TallyPort > 0) {
+		cfg.TallyInstances[0].Host = cfg.TallyHost
+		cfg.TallyInstances[0].Port = cfg.TallyPort
+	}
+	if payload.ExcludedCompanies != nil {
+		cfg.ExcludedCompanies = append([]string(nil), (*payload.ExcludedCompanies)...)
 	}
 	if cfg.CompanyFolderOverrides == nil {
 		cfg.CompanyFolderOverrides = make(map[string]string)
@@ -645,6 +806,45 @@ func (s *Server) handleAPISync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "result": res})
+}
+
+func (s *Server) handleAPIPause(w http.ResponseWriter, r *http.Request) {
+	if s.deps.PauseSync == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "PAUSE_UNAVAILABLE", "pause sync not wired")
+		return
+	}
+	var payload struct {
+		Minutes int `json:"minutes"`
+	}
+	_ = decodeRequestBodyOrForm(r, &payload, func(form url.Values) {
+		payload.Minutes, _ = strconv.Atoi(form.Get("minutes"))
+	})
+	if payload.Minutes <= 0 {
+		payload.Minutes = 60
+	}
+	if payload.Minutes > 1440 {
+		payload.Minutes = 1440
+	}
+	until := s.deps.PauseSync(time.Duration(payload.Minutes) * time.Minute)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "paused",
+		"paused":             true,
+		"minutes":            payload.Minutes,
+		"paused_until":       until.UTC().Format(time.RFC3339),
+		"paused_until_local": until.Local().Format("15:04"),
+	})
+}
+
+func (s *Server) handleAPIResume(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.ResumeSync == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "RESUME_UNAVAILABLE", "resume sync not wired")
+		return
+	}
+	s.deps.ResumeSync()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "resumed",
+		"paused": false,
+	})
 }
 
 func (s *Server) handleAPIReconcile(w http.ResponseWriter, r *http.Request) {
@@ -786,15 +986,33 @@ func (s *Server) getCredentials() (config.Credentials, error) {
 	return config.Credentials{}, config.ErrCredentialsNotFound
 }
 
-func (s *Server) getTallyClient(cfg config.AgentConfig) *tally.Client {
-	if s.deps.TallyClient != nil {
+func (s *Server) pausedUntil() time.Time {
+	if s.deps.PausedUntil != nil {
+		return s.deps.PausedUntil()
+	}
+	return time.Time{}
+}
+
+func (s *Server) getTallyClientForPort(host string, port int, isPrimary bool, cfg config.AgentConfig) *tally.Client {
+	if s.deps.TallyClientForPort != nil {
+		if tc := s.deps.TallyClientForPort(host, port); tc != nil {
+			return tc
+		}
+	}
+	if isPrimary && s.deps.TallyClient != nil {
 		if tc := s.deps.TallyClient(); tc != nil {
 			return tc
 		}
 	}
+	if strings.TrimSpace(host) == "" {
+		host = cfg.TallyHost
+	}
+	if port <= 0 {
+		port = cfg.TallyPort
+	}
 	tcCfg := tally.DefaultClientConfig()
-	tcCfg.Host = cfg.TallyHost
-	tcCfg.Port = cfg.TallyPort
+	tcCfg.Host = host
+	tcCfg.Port = port
 	tcCfg.PingTimeout = 1500 * time.Millisecond
 	tcCfg.LightReadTimeout = 5 * time.Second
 	return tally.NewClient(tcCfg)

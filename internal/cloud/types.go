@@ -38,6 +38,8 @@ type HeartbeatCompanySummary struct {
 	BooksFrom     string `json:"books_from"`
 	AltMstID      int64  `json:"alt_mst_id"`
 	AltVchID      int64  `json:"alt_vch_id"`
+	SourcePort    int    `json:"source_port,omitempty"`
+	SourceLabel   string `json:"source_label,omitempty"`
 }
 
 // HeartbeatRequest reports agent liveness, Tally environment, and 4-point diagnostics.
@@ -96,6 +98,8 @@ type CompanyRegisterRequest struct {
 	EndingAt         string `json:"ending_at,omitempty"`
 	LastVoucherDate  string `json:"last_voucher_date,omitempty"`
 	IsEditLogEnabled bool   `json:"is_edit_log_enabled"`
+	SourcePort       int    `json:"source_port,omitempty"`
+	SourceLabel      string `json:"source_label,omitempty"`
 }
 
 // CompanyRegisterResponse returns the assigned tally_company_id and committed cursors.

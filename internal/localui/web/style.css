@@ -64,6 +64,30 @@ h2 { margin: 0 0 12px; font-size: 16px; }
 .pill.ok { background: var(--ok-bg); color: var(--ok-ink); }
 .pill.warn { background: var(--warn-bg); color: var(--warn-ink); }
 .pill.error { background: var(--err-bg); color: var(--err-ink); }
+.pill.disabled { background: #e2e8f0; color: #475569; }
+button.warn-btn { background: #b45309; }
+button.warn-btn:hover { background: #92400e; }
+button.danger-btn { background: #b91c1c; padding: 6px 10px; font-size: 12px; }
+button.danger-btn:hover { background: #991b1b; }
+.inst-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1.2fr 100px auto auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.badge-port {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #e0f2fe;
+  color: #075985;
+}
+@media (max-width: 640px) {
+  .inst-row { grid-template-columns: 1fr 1fr; }
+}
 .guide { margin-top: 8px; padding: 8px 10px; background: #f8fafc; border-left: 3px solid var(--accent); font-size: 12px; color: var(--muted); }
 label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
 input[type="text"], input[type="url"], input[type="number"], input[type="password"] {

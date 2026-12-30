@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/opentally/opentally-bridge/internal/cloud"
@@ -19,8 +20,8 @@ import (
 )
 
 const (
-	DefaultMaxChunkRows     = 500
-	DefaultFollowUpDelay    = 5 * time.Second
+	DefaultMaxChunkRows     = 200
+	DefaultFollowUpDelay    = 30 * time.Second
 	DefaultDriftTolerancePa = 1 // ₹0.01 (1 paise)
 )
 
@@ -38,18 +39,87 @@ type CloudSink interface {
 	IngestReports(ctx context.Context, idempKey string, req cloud.IngestReportsRequest) (*cloud.IngestResponse, error)
 }
 
+// SessionRegistry tracks companies already registered with the cloud during the current
+// process session so idle poll ticks skip redundant RegisterCompany and BookExtent calls.
+type SessionRegistry struct {
+	mu         sync.RWMutex
+	registered map[string]bool
+}
+
+// NewSessionRegistry creates an empty thread-safe session registry.
+func NewSessionRegistry() *SessionRegistry {
+	return &SessionRegistry{
+		registered: make(map[string]bool),
+	}
+}
+
+// IsRegistered reports whether identityHash has already been registered in this session.
+func (r *SessionRegistry) IsRegistered(identityHash string) bool {
+	if r == nil || identityHash == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.registered[identityHash]
+}
+
+// MarkRegistered records that identityHash was registered and enabled in this session.
+func (r *SessionRegistry) MarkRegistered(identityHash string) {
+	if r == nil || identityHash == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.registered == nil {
+		r.registered = make(map[string]bool)
+	}
+	r.registered[identityHash] = true
+	r.mu.Unlock()
+}
+
+// Forget removes identityHash from the session cache so the next cycle re-registers it.
+func (r *SessionRegistry) Forget(identityHash string) {
+	if r == nil || identityHash == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.registered, identityHash)
+	r.mu.Unlock()
+}
+
+// Reset clears all session registration entries (e.g., after re-pairing to a new server).
+func (r *SessionRegistry) Reset() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.registered = make(map[string]bool)
+	r.mu.Unlock()
+}
+
 // Config configures the 2-level AlterID watermark syncer.
 type Config struct {
 	MaxChunkRows        int
 	GentleBackfillPause time.Duration
 	FollowUpDelay       time.Duration
 	Now                 func() time.Time
+	Session             *SessionRegistry
+}
+
+// CycleOptions controls per-company sync behavior and multi-instance source metadata.
+type CycleOptions struct {
+	IncludeReports  bool
+	ForceReRegister bool
+	SourcePort      int
+	SourceLabel     string
 }
 
 // CycleResult summarizes one SyncCompanyCycle execution for observability and scheduling.
 type CycleResult struct {
 	IdentityHash          string
 	TallyCompanyID        int64
+	SourcePort            int
+	SourceLabel           string
+	IdleSkipped           bool
 	FYSplitDetected       bool
 	BackupRollback        bool
 	MastersSynced         int
@@ -80,6 +150,7 @@ type Syncer struct {
 	store       *store.Store
 	profile     tally.SchemaProfile
 	cfg         Config
+	session     *SessionRegistry
 }
 
 // New creates a Syncer bound to local Tally, cloud API, and local SQLite store.
@@ -93,12 +164,17 @@ func New(tc *tally.Client, sink CloudSink, st *store.Store, cfg Config) *Syncer 
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	sess := cfg.Session
+	if sess == nil {
+		sess = NewSessionRegistry()
+	}
 	return &Syncer{
 		tallyClient: tc,
 		cloudSink:   sink,
 		store:       st,
 		profile:     tally.SchemaPrime3Plus,
 		cfg:         cfg,
+		session:     sess,
 	}
 }
 
@@ -143,7 +219,17 @@ func (s *Syncer) SyncOnce(ctx context.Context, includeReports bool) ([]CycleResu
 // SyncCompanyCycle runs one complete 2-level AlterID delta, balance/bills refresh, and optional
 // report snapshot sync for a single loaded Tally company.
 func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, includeReports bool) (CycleResult, error) {
-	res := CycleResult{IdentityHash: co.IdentityHash}
+	return s.SyncCompanyCycleWithOptions(ctx, co, CycleOptions{IncludeReports: includeReports})
+}
+
+// SyncCompanyCycleWithOptions runs one 2-level AlterID cycle with explicit session/source options
+// and an ultra-lightweight idle fast-path when AlterIDs have not changed.
+func (s *Syncer) SyncCompanyCycleWithOptions(ctx context.Context, co parsers.CompanyInfo, opts CycleOptions) (CycleResult, error) {
+	res := CycleResult{
+		IdentityHash: co.IdentityHash,
+		SourcePort:   opts.SourcePort,
+		SourceLabel:  opts.SourceLabel,
+	}
 
 	// 1. Load local state (or detect brand-new / FY-split company via identity_hash).
 	localState, err := s.store.GetCompanyState(ctx, co.IdentityHash)
@@ -159,6 +245,30 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 		}
 	}
 
+	sourceChanged := (opts.SourcePort > 0 && localState.SourcePort != opts.SourcePort) ||
+		(opts.SourceLabel != "" && localState.SourceLabel != opts.SourceLabel)
+
+	// Fast-path idle check: when already registered in this session and both AlterIDs match our
+	// committed local watermarks, skip RegisterCompany, opening fetchExtent, and closing fetchExtent!
+	if !isNewIdentity &&
+		s.session.IsRegistered(co.IdentityHash) &&
+		localState.TallyCompanyID > 0 &&
+		co.AltMstID == localState.LastMasterAlterID &&
+		co.AltVchID == localState.LastVoucherAlterID &&
+		!opts.IncludeReports &&
+		!opts.ForceReRegister &&
+		!sourceChanged {
+		res.TallyCompanyID = localState.TallyCompanyID
+		if res.SourcePort == 0 {
+			res.SourcePort = localState.SourcePort
+		}
+		if res.SourceLabel == "" {
+			res.SourceLabel = localState.SourceLabel
+		}
+		res.IdleSkipped = true
+		return res, nil
+	}
+
 	// 2. Register/refresh company with cloud and reconcile committed cursors.
 	regResp, err := s.cloudSink.RegisterCompany(ctx, cloud.CompanyRegisterRequest{
 		CompanyGUID:      co.GUID,
@@ -172,6 +282,8 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 		EndingAt:         isoOrRaw(co.EndingAt),
 		LastVoucherDate:  isoOrRaw(co.LastVoucherDate),
 		IsEditLogEnabled: co.IsEditLogEnabled,
+		SourcePort:       opts.SourcePort,
+		SourceLabel:      opts.SourceLabel,
 	})
 	if err != nil {
 		return res, fmt.Errorf("syncer: register company: %w", err)
@@ -195,6 +307,12 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 	localState.LastVoucherDate = co.LastVoucherDate
 	localState.IsSandbox = regResp.IsSandbox
 	localState.IsEditLogEnabled = co.IsEditLogEnabled
+	if opts.SourcePort > 0 {
+		localState.SourcePort = opts.SourcePort
+	}
+	if opts.SourceLabel != "" {
+		localState.SourceLabel = opts.SourceLabel
+	}
 	if regResp.MinWritableDate != "" {
 		if d, err := tally.ParseISODate(regResp.MinWritableDate); err == nil {
 			localState.MinWritableDate = string(d)
@@ -204,11 +322,15 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 	if err := s.store.UpsertCompanyState(ctx, localState); err != nil {
 		return res, err
 	}
+	res.SourcePort = localState.SourcePort
+	res.SourceLabel = localState.SourceLabel
 
 	// Honor cloud-side sync pause (sync_enabled=false) without running delta/snapshot syncs.
 	if !regResp.SyncEnabled {
+		s.session.Forget(co.IdentityHash)
 		return res, nil
 	}
+	s.session.MarkRegistered(co.IdentityHash)
 
 	// 3. Opening CompanyBookExtent check + Backup-Rollback detection.
 	openingExtent, err := s.fetchExtent(ctx, co.Name)
@@ -266,15 +388,16 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 		voucherAdvanced = true
 	}
 
-	// 6. Paired-Extent check for bounded delta: if Tally advanced mid-delta, keep the committed
-	// delta up to openingExtent and schedule a 5s follow-up tick!
-	closingExtent, err := s.fetchExtent(ctx, co.Name)
-	if err != nil {
-		return res, err
-	}
-	if closingExtent.AltVchID > openingExtent.AltVchID || closingExtent.AltMstID > openingExtent.AltMstID {
-		res.NeedsFollowUp = true
-		res.FollowUpAfter = s.cfg.FollowUpDelay
+	// 6. Paired-Extent check for bounded delta: skip closing fetchExtent when nothing changed!
+	if masterAdvanced || voucherAdvanced || resetCursor {
+		closingExtent, err := s.fetchExtent(ctx, co.Name)
+		if err != nil {
+			return res, err
+		}
+		if closingExtent.AltVchID > openingExtent.AltVchID || closingExtent.AltMstID > openingExtent.AltMstID {
+			res.NeedsFollowUp = true
+			res.FollowUpAfter = s.cfg.FollowUpDelay
+		}
 	}
 
 	// 7. Auto balance & pending bills snapshot refresh whenever AltVchId advances (strict paired-extent!).
@@ -302,7 +425,7 @@ func (s *Syncer) SyncCompanyCycle(ctx context.Context, co parsers.CompanyInfo, i
 	}
 
 	// 9. Optional authoritative Financial/Inventory report snapshots (strict paired-extent!).
-	if includeReports {
+	if opts.IncludeReports {
 		synced, err := s.SyncReports(ctx, localState, co, fromDate, toDate, envelopes.AllReportTypes)
 		if err != nil {
 			if errors.Is(err, ErrExtentChanged) {
